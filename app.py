@@ -204,15 +204,15 @@ def container_args(row, ipv6=True):
     return args
 
 
-def apply_warp_license(proxy_id, license_key):
-    sync_warp_license(proxy_id, "set", license_key)
+def apply_warp_license(proxy_id, license_key, proxy=None):
+    sync_warp_license(proxy_id, "set", license_key, proxy)
 
 
-def clear_warp_license(proxy_id):
-    sync_warp_license(proxy_id, "reset")
+def clear_warp_license(proxy_id, proxy=None):
+    sync_warp_license(proxy_id, "reset", proxy=proxy)
 
 
-def sync_warp_license(proxy_id, action, license_key=None):
+def sync_warp_license(proxy_id, action, license_key=None, proxy=None):
     config_path = "/etc/wireguard/masque-config.json"
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
@@ -242,6 +242,78 @@ def sync_warp_license(proxy_id, action, license_key=None):
     state = docker("inspect", "-f", "{{.State.Status}}", proxy_id, check=False).stdout.strip()
     if state != "running":
         raise HTTPException(502, "WARP+ license was applied, but the proxy did not return to running state")
+    if action == "set":
+        wait_for_proxy_ipv4(proxy_id, proxy)
+
+
+def wait_for_proxy_ipv4(proxy_id, proxy=None, attempts=12):
+    if proxy is None:
+        with db() as conn:
+            proxy = conn.execute("SELECT port,username,password FROM proxies WHERE id=?", (proxy_id,)).fetchone()
+    row = proxy
+    if not row:
+        raise HTTPException(404, "Proxy not found while verifying WARP+ egress")
+    command = ["curl", "-4", "-fsS", "--max-time", "5", "--socks5-hostname", f"host.docker.internal:{row['port']}", "-U", f"{row['username']}:{row['password']}", "https://api.ipify.org"]
+    last_error = "No IPv4 response from the SOCKS5 proxy"
+    for attempt in range(attempts):
+        try:
+            result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=7)
+            address = str(ipaddress.ip_address(result.stdout.strip()))
+            return address
+        except subprocess.CalledProcessError as exc:
+            last_error = (exc.stderr.strip() or exc.stdout.strip() or last_error)[-400:]
+        except (subprocess.TimeoutExpired, ValueError) as exc:
+            last_error = str(exc) or last_error
+        if attempt + 1 < attempts:
+            time.sleep(5)
+    raise HTTPException(502, f"WARP+ license was applied, but IPv4 egress did not become ready: {last_error}")
+
+
+def probe_socks_egress(row, version, quick=False):
+    family_flag = f"-{version}"
+    proxy_url = f"host.docker.internal:{row['port']}"
+    auth = f"{row['username']}:{row['password']}"
+    probes = (("https://api.ipify.org", False),) if quick else (
+        ("https://api.ipify.org", False),
+        ("https://www.cloudflare.com/cdn-cgi/trace", True),
+    )
+    errors = []
+    for attempt in range(1 if quick else 2):
+        for url, is_trace in probes:
+            timeout = "5" if quick else "8"
+            command = ["curl", family_flag, "-fsS", "--max-time", timeout, "--socks5-hostname", proxy_url, "-U", auth, url]
+            try:
+                response = subprocess.run(command, check=True, capture_output=True, text=True, timeout=int(timeout) + 2).stdout.strip()
+                if is_trace:
+                    response = next((line[3:] for line in response.splitlines() if line.startswith("ip=")), "")
+                return str(ipaddress.ip_address(response)), None
+            except subprocess.CalledProcessError as exc:
+                errors.append((exc.stderr.strip() or exc.stdout.strip() or "SOCKS5 request failed")[-300:])
+            except subprocess.TimeoutExpired:
+                errors.append("Connection timed out through SOCKS5")
+            except ValueError:
+                errors.append("IP check service returned an invalid address")
+        if attempt == 0:
+            time.sleep(2)
+    return None, "; ".join(errors)
+
+
+def wait_for_proxy_egress(row, attempts=12):
+    last_errors = {}
+    for attempt in range(attempts):
+        addresses = {}
+        for version in (4, 6):
+            address, error = probe_socks_egress(row, version, quick=True)
+            if address:
+                addresses[f"ipv{version}"] = address
+            else:
+                last_errors[f"ipv{version}"] = error
+        if addresses:
+            return addresses
+        if attempt + 1 < attempts:
+            time.sleep(5)
+    detail = "; ".join(f"{family}: {error}" for family, error in last_errors.items())
+    raise HTTPException(502, f"Proxy container is running but WARP egress is unavailable: {detail}")
 
 
 def reconcile_tunnel_protocol():
@@ -326,15 +398,15 @@ def edit_proxy(proxy_id: str, body: EditProxy, request: Request):
     try:
         docker(*container_args(updated, bool(updated["ipv6"])))
         if updated["warp_license"]:
-            apply_warp_license(proxy_id, updated["warp_license"])
+            apply_warp_license(proxy_id, updated["warp_license"], updated)
         elif old["warp_license"]:
-            clear_warp_license(proxy_id)
+            clear_warp_license(proxy_id, updated)
     except HTTPException as exc:
         docker("rm", "-f", proxy_id, check=False)
         try:
             docker(*container_args(old, bool(old["ipv6"])))
             if old["warp_license"]:
-                apply_warp_license(proxy_id, old["warp_license"])
+                apply_warp_license(proxy_id, old["warp_license"], old)
         except HTTPException as restore_error:
             logger.error("Failed restoring %s after edit: %s", proxy_id, restore_error.detail)
         set_proxy_operation(proxy_id, "error", f"Edit failed; previous configuration restored. {exc.detail}")
@@ -405,7 +477,7 @@ def reset_keys(proxy_id: str):
         docker("volume", "create", new_volume)
         docker(*container_args(proxy, bool(proxy["ipv6"])))
         if proxy["warp_license"]:
-            apply_warp_license(proxy_id, proxy["warp_license"])
+            apply_warp_license(proxy_id, proxy["warp_license"], proxy)
         deadline = time.monotonic() + 120
         new_ipv4 = None
         while time.monotonic() < deadline:
@@ -430,7 +502,7 @@ def reset_keys(proxy_id: str):
         try:
             docker(*container_args({**proxy, "volume": old_volume}, bool(proxy["ipv6"])))
             if proxy["warp_license"]:
-                apply_warp_license(proxy_id, proxy["warp_license"])
+                apply_warp_license(proxy_id, proxy["warp_license"], {**proxy, "volume": old_volume})
         except HTTPException as restore_error:
             logger.error("Failed restoring %s on old key volume: %s", proxy_id, restore_error.detail)
         docker("volume", "rm", new_volume, check=False)
@@ -446,7 +518,7 @@ def reset_keys(proxy_id: str):
 @app.post("/api/proxies/{proxy_id}/reconnect")
 def reconnect_proxy(proxy_id: str):
     with db() as conn:
-        row = conn.execute("SELECT id FROM proxies WHERE id=?", (proxy_id,)).fetchone()
+        row = conn.execute("SELECT * FROM proxies WHERE id=?", (proxy_id,)).fetchone()
     if not row:
         raise HTTPException(404, "Proxy not found")
     set_proxy_operation(proxy_id, "reconnecting", "Disconnecting and reconnecting with existing identity")
@@ -455,11 +527,12 @@ def reconnect_proxy(proxy_id: str):
         state = docker("inspect", "-f", "{{.State.Status}}", proxy_id, check=False).stdout.strip()
         if state != "running":
             raise HTTPException(502, f"Proxy did not return to running state: {state or 'unknown'}")
+        egress = wait_for_proxy_egress(row)
     except HTTPException as exc:
         set_proxy_operation(proxy_id, "error", str(exc.detail))
         raise
     set_proxy_operation(proxy_id, "live", "Reconnected using existing WARP identity")
-    return {"id": proxy_id, "status": "reconnected", "protocol": TUNNEL_PROTOCOL, "message": "Client reconnected; existing identity retained"}
+    return {"id": proxy_id, "status": "reconnected", "protocol": TUNNEL_PROTOCOL, "egress": egress, "message": "Client reconnected; existing identity retained and egress verified"}
 
 
 def set_proxy_operation(proxy_id, state, message=""):
@@ -507,25 +580,18 @@ def check_proxy(proxy_id: str):
         raise HTTPException(404, "Proxy not found")
     set_proxy_operation(proxy_id, "checking", "Checking IPv4 and IPv6 egress")
     result = {"id": proxy_id, "ipv4": None, "ipv6": None, "region": None, "errors": {}}
-    for version, url in ((4, "https://api.ipify.org"), (6, "https://api6.ipify.org")):
-        try:
-            output = subprocess.run(["curl", "-fsS", "--max-time", "12", "--socks5-hostname", f"host.docker.internal:{row['port']}", "-U", f"{row['username']}:{row['password']}", url], check=True, capture_output=True, text=True, timeout=15)
-            address = output.stdout.strip()
-            ipaddress.ip_address(address)
-            result[f"ipv{version}"] = address
-            if version == 4:
-                geo = urllib.request.urlopen(f"https://ipapi.co/{address}/json/", timeout=8)
-                location = json.loads(geo.read())
+    for version in (4, 6):
+        address, error = probe_socks_egress(row, version)
+        result[f"ipv{version}"] = address
+        if error:
+            result["errors"][f"ipv{version}"] = error
+        if version == 4 and address:
+            try:
+                with urllib.request.urlopen(f"https://ipapi.co/{address}/json/", timeout=8) as geo:
+                    location = json.loads(geo.read())
                 result["region"] = ", ".join(filter(None, [location.get("city"), location.get("country_name"), location.get("org")]))
-        except subprocess.TimeoutExpired:
-            result["errors"][f"ipv{version}"] = "Connection timed out while testing SOCKS5 egress"
-        except subprocess.CalledProcessError as exc:
-            detail = exc.stderr.strip() or exc.stdout.strip() or "SOCKS5 request failed"
-            result["errors"][f"ipv{version}"] = detail[-400:]
-        except (ValueError, urllib.error.URLError) as exc:
-            result["errors"][f"ipv{version}"] = str(exc) or "Could not reach IP check service"
-        except Exception as exc:
-            result["errors"][f"ipv{version}"] = f"{type(exc).__name__}: {exc}"
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+                result["region"] = None
     result["ok"] = bool(result["ipv4"] or result["ipv6"])
     if not result["ok"]:
         result["detail"] = "; ".join(f"IPv{version}: {message}" for version, message in result["errors"].items()) or "Neither IPv4 nor IPv6 egress succeeded"
