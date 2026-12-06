@@ -35,7 +35,8 @@ if grep -q '^PROXY_PORT_MAX=20000$' .env; then sed -i 's/^PROXY_PORT_MAX=.*/PROX
 if ! grep -q '^PROXY_PORT_MIN=' .env; then echo 'PROXY_PORT_MIN=1024' >> .env; fi
 if ! grep -q '^PROXY_PORT_MAX=' .env; then echo 'PROXY_PORT_MAX=65535' >> .env; fi
 sed -i '/^PANEL_TOKEN=/d' .env
-docker compose up -d --build
+docker compose build --pull
+docker compose up -d --force-recreate
 echo
 echo "WARP Manager is running at http://<server-ip>:8080"
 echo "Manage service: cd ${INSTALL_DIR} && docker compose logs -f"

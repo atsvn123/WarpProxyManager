@@ -50,6 +50,12 @@ def docker(*args, check=True):
 @asynccontextmanager
 async def lifespan(_app):
     DATA.mkdir(parents=True, exist_ok=True)
+    if not Path("/var/run/docker.sock").exists():
+        logger.error("Docker socket is not mounted at /var/run/docker.sock")
+    try:
+        docker("version", "--format", "{{.Client.Version}}/{{.Server.Version}}")
+    except HTTPException as exc:
+        logger.error("Docker is unavailable during startup: %s", exc.detail)
     with db() as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS proxies (id TEXT PRIMARY KEY, name TEXT NOT NULL, port INTEGER UNIQUE NOT NULL, username TEXT NOT NULL, password TEXT NOT NULL, endpoint TEXT NOT NULL, ipv6 INTEGER NOT NULL DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
         columns = {row[1] for row in conn.execute("PRAGMA table_info(proxies)")}

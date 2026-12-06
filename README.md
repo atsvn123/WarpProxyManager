@@ -39,6 +39,15 @@ sudo systemctl status warp-manager-firewall.service
 
 The setup opens TCP 8080 and proxy ports TCP 1024-65535 in Docker's `DOCKER-USER` chain for IPv4 and IPv6 when available. The server provider's external firewall/security group must also permit the required ports. Proxy creation accepts ports from 1024 through 65535, inclusive. This broad range is necessary to support arbitrary user-selected ports; choose ports that are not already used by the host or another container.
 
+If the panel reports `Docker CLI is unavailable in the panel container`, update and rebuild the panel image so the Docker CLI is included:
+
+```bash
+sudo bash /opt/WarpProxyManager/setup.sh
+sudo docker compose -f /opt/WarpProxyManager/docker-compose.yml exec panel docker version
+```
+
+The panel container must also have `/var/run/docker.sock` mounted from the host; Compose configures this mount. Check panel startup details with `sudo docker compose -f /opt/WarpProxyManager/docker-compose.yml logs --tail=100 panel`.
+
 ## API
 
 The API does not require a token. `GET /api/config` returns configured endpoints.
