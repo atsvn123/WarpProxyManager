@@ -164,6 +164,8 @@ def public_proxy(row, host):
 
 
 def create_one(body: CreateProxy):
+    if body.warp_license and TUNNEL_PROTOCOL != "masque":
+        raise HTTPException(400, "WARP+ license binding is supported only with the MASQUE/usque tunnel")
     endpoint = body.endpoint or (ENDPOINTS[0] if ENDPOINTS else "")
     if not endpoint:
         raise HTTPException(400, "Configure at least one WARP_ENDPOINTS value")
@@ -181,7 +183,11 @@ def create_one(body: CreateProxy):
         conn.execute("INSERT INTO proxies(id,name,port,username,password,endpoint,ipv6,volume,warp_license) VALUES (:id,:name,:port,:username,:password,:endpoint,:ipv6,:volume,:warp_license)", row)
     try:
         docker(*container_args(row, body.ipv6))
+        if row["warp_license"]:
+            apply_warp_license(row["id"], row["warp_license"])
     except HTTPException:
+        docker("rm", "-f", row["id"], check=False)
+        docker("volume", "rm", row["volume"], check=False)
         with db() as conn:
             conn.execute("DELETE FROM proxies WHERE id=?", (row["id"],))
         raise
@@ -194,8 +200,48 @@ def container_args(row, ipv6=True):
     if ipv6:
         args.extend(["-p", f"[::]:{row['port']}:1080"])
     volume = row["volume"] or f"{row['id']}-data"
-    args.extend(["-v", f"{volume}:/etc/wireguard", "-e", f"SOCKS_USER={row['username']}", "-e", f"SOCKS_PASS={row['password']}", "-e", f"ENABLE_IPV6={'1' if ipv6 else '0'}", "-e", f"TUNNEL_PROTOCOL={protocol}", "-e", f"MASQUE_PROXY_MODE={MASQUE_PROXY_MODE}", "-e", f"MASQUE_HTTP2={MASQUE_HTTP2}", "-e", f"USQUE_DEVICE_NAME={row['name']}", "-e", f"WARP_LICENSE={row.get('warp_license') or ''}", "-e", f"ENDPOINT_IP={row['endpoint']}", IMAGE])
+    args.extend(["-v", f"{volume}:/etc/wireguard", "-e", f"SOCKS_USER={row['username']}", "-e", f"SOCKS_PASS={row['password']}", "-e", f"ENABLE_IPV6={'1' if ipv6 else '0'}", "-e", f"TUNNEL_PROTOCOL={protocol}", "-e", f"MASQUE_PROXY_MODE={MASQUE_PROXY_MODE}", "-e", f"MASQUE_HTTP2={MASQUE_HTTP2}", "-e", f"USQUE_DEVICE_NAME={row['name']}", "-e", f"ENDPOINT_IP={row['endpoint']}", IMAGE])
     return args
+
+
+def apply_warp_license(proxy_id, license_key):
+    sync_warp_license(proxy_id, "set", license_key)
+
+
+def clear_warp_license(proxy_id):
+    sync_warp_license(proxy_id, "reset")
+
+
+def sync_warp_license(proxy_id, action, license_key=None):
+    config_path = "/etc/wireguard/masque-config.json"
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        ready = docker("exec", proxy_id, "test", "-s", config_path, check=False)
+        if ready.returncode == 0:
+            break
+        state = docker("inspect", "-f", "{{.State.Status}}", proxy_id, check=False).stdout.strip()
+        if state not in {"running", "restarting"}:
+            raise HTTPException(502, "MicroWARP stopped before its MASQUE identity was ready")
+        time.sleep(2)
+    else:
+        raise HTTPException(504, "Timed out waiting for the MASQUE identity before updating WARP+ license")
+
+    command = ["exec", proxy_id, "usque", "-c", config_path, "account", action]
+    if license_key:
+        command.append(license_key)
+    result = docker(*command, check=False)
+    if result.returncode != 0:
+        raise HTTPException(502, f"usque could not {action} the WARP+ license; verify the key and inspect the proxy container logs")
+    account = docker("exec", proxy_id, "usque", "-c", config_path, "account", "info", check=False)
+    if account.returncode != 0:
+        raise HTTPException(502, "usque accepted the license command but account status could not be verified")
+    if action == "set" and license_key not in account.stdout:
+        raise HTTPException(502, "usque accepted the license command but the account does not report the supplied license")
+
+    docker("restart", proxy_id)
+    state = docker("inspect", "-f", "{{.State.Status}}", proxy_id, check=False).stdout.strip()
+    if state != "running":
+        raise HTTPException(502, "WARP+ license was applied, but the proxy did not return to running state")
 
 
 def reconcile_tunnel_protocol():
@@ -251,11 +297,15 @@ def list_proxies(request: Request):
 @app.post("/api/proxies", status_code=201)
 def create_proxy(body: CreateProxy, request: Request):
     row = create_one(body)
-    return {**public_proxy(row, public_host(request)), "status": "running", "protocol": TUNNEL_PROTOCOL}
+    result = {**public_proxy(row, public_host(request)), "status": "running", "protocol": TUNNEL_PROTOCOL}
+    result["warp_plus_bound"] = bool(row["warp_license"])
+    return result
 
 
 @app.put("/api/proxies/{proxy_id}")
 def edit_proxy(proxy_id: str, body: EditProxy, request: Request):
+    if body.warp_license and TUNNEL_PROTOCOL != "masque":
+        raise HTTPException(400, "WARP+ license binding is supported only with the MASQUE/usque tunnel")
     with db() as conn:
         existing = conn.execute("SELECT * FROM proxies WHERE id=?", (proxy_id,)).fetchone()
         if not existing:
@@ -275,10 +325,16 @@ def edit_proxy(proxy_id: str, body: EditProxy, request: Request):
     docker("rm", "-f", proxy_id, check=False)
     try:
         docker(*container_args(updated, bool(updated["ipv6"])))
+        if updated["warp_license"]:
+            apply_warp_license(proxy_id, updated["warp_license"])
+        elif old["warp_license"]:
+            clear_warp_license(proxy_id)
     except HTTPException as exc:
         docker("rm", "-f", proxy_id, check=False)
         try:
             docker(*container_args(old, bool(old["ipv6"])))
+            if old["warp_license"]:
+                apply_warp_license(proxy_id, old["warp_license"])
         except HTTPException as restore_error:
             logger.error("Failed restoring %s after edit: %s", proxy_id, restore_error.detail)
         set_proxy_operation(proxy_id, "error", f"Edit failed; previous configuration restored. {exc.detail}")
@@ -302,7 +358,7 @@ def bulk_create(body: BulkCreate, request: Request):
         port = body.start_port + index
         try:
             row = create_one(CreateProxy(name=f"{body.name_prefix}-{index + 1}", port=port, ipv6=body.ipv6, endpoint=body.endpoint, warp_license=body.warp_license))
-            results.append({**public_proxy(row, host), "status": "running", "protocol": TUNNEL_PROTOCOL})
+            results.append({**public_proxy(row, host), "status": "running", "protocol": TUNNEL_PROTOCOL, "warp_plus_bound": bool(row["warp_license"])})
         except HTTPException as exc:
             results.append({"port": port, "name": f"{body.name_prefix}-{index + 1}", "status": "error", "error": exc.detail})
     return {"created": sum(result["status"] == "running" for result in results), "failed": sum(result["status"] == "error" for result in results), "results": results}
@@ -348,6 +404,8 @@ def reset_keys(proxy_id: str):
     try:
         docker("volume", "create", new_volume)
         docker(*container_args(proxy, bool(proxy["ipv6"])))
+        if proxy["warp_license"]:
+            apply_warp_license(proxy_id, proxy["warp_license"])
         deadline = time.monotonic() + 120
         new_ipv4 = None
         while time.monotonic() < deadline:
@@ -371,6 +429,8 @@ def reset_keys(proxy_id: str):
         docker("rm", "-f", proxy_id, check=False)
         try:
             docker(*container_args({**proxy, "volume": old_volume}, bool(proxy["ipv6"])))
+            if proxy["warp_license"]:
+                apply_warp_license(proxy_id, proxy["warp_license"])
         except HTTPException as restore_error:
             logger.error("Failed restoring %s on old key volume: %s", proxy_id, restore_error.detail)
         docker("volume", "rm", new_volume, check=False)

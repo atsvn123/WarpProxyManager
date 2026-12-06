@@ -372,10 +372,11 @@ $('#create-form').onsubmit = async event => {
       const result = await api('/proxies/bulk', { method: 'POST', body: JSON.stringify(body) });
       const failures = result.results.filter(item => item.status === 'error');
       if (result.failed && !result.created) throw Error(failures.map(item => `${item.port}: ${item.error}`).join('; '));
-      toast(`Tạo xong: ${result.created} thành công, ${result.failed} lỗi`);
+      const licenseMessage = body.warp_license && result.created ? ' · WARP+ đã bind cho proxy tạo thành công' : '';
+      toast(`Tạo xong: ${result.created} thành công, ${result.failed} lỗi${licenseMessage}`, 6000);
     } else {
-      await api('/proxies', { method: 'POST', body: JSON.stringify(body) });
-      toast('Đã tạo proxy');
+      const result = await api('/proxies', { method: 'POST', body: JSON.stringify(body) });
+      toast(result.warp_plus_bound ? 'Đã tạo proxy và bind WARP+ thành công' : 'Đã tạo proxy');
     }
     createDialog.close();
     form.reset();
