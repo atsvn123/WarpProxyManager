@@ -65,7 +65,7 @@ Create body fields: `name`, required unique `port` (`1024-65535`), optional `use
 
 Set `PUBLIC_HOST` in `.env` to the public IPv4 address or DNS name users should connect to. If unset, the panel detects the server's public IPv4 at startup and uses the incoming public host when available. The dashboard displays each SOCKS5 URL with its resolved host and has a copy fallback for browsers without Clipboard API access.
 
-MASQUE is the default because it avoids the WireGuard UDP transport. `MASQUE_PROXY_MODE=socks` enables MicroWARP's full SOCKS mode (TCP and UDP); it uses more memory than WireGuard. Existing instances are recreated automatically with the configured tunnel protocol when the panel starts, preserving their named `/etc/wireguard` volumes. With MASQUE enabled, endpoint rotation is disabled because `ENDPOINT_IP` is a WireGuard setting.
+MASQUE is the default because it avoids the WireGuard UDP transport. `MASQUE_PROXY_MODE=socks` enables MicroWARP's full SOCKS mode (TCP and UDP); it uses more memory than WireGuard. Existing instances are recreated automatically with the configured tunnel protocol when the panel starts, preserving their named `/etc/wireguard` volumes. With MASQUE enabled, endpoint rotation is disabled because `ENDPOINT_IP` is a WireGuard setting. The **Đổi IP / Reset keys** action makes a fresh identity volume and re-registers that proxy; it is best-effort, Cloudflare may rate-limit new registrations, and a different egress IP is not guaranteed. The old identity is retained and the old proxy restored if the new container fails to start.
 
 The proxy list supports per-instance selection and select-all, with bulk test (shows IP/region per row and copies the report), bulk copy of SOCKS5 URLs, and bulk delete. Each long-running action shows progress. Bulk generation is available in the UI and at `POST /api/proxies/bulk` with `name_prefix`, `start_port`, `count` (1-100), and optional `ipv6`/`endpoint`; it reports success or failure per port.
 
@@ -79,6 +79,6 @@ curl -X POST http://127.0.0.1:8080/api/proxies/bulk \
 
 ## Tunnel behavior
 
-With WireGuard, `ENDPOINT_IP` chooses a peer address, not a guaranteed egress IP. Rotating it cannot promise distinct IP ranges. With MASQUE, endpoint selection is handled by MicroWARP/usque. The check action queries `api.ipify.org` and `api6.ipify.org` through each SOCKS instance and returns per-family connection errors when a check fails.
+With WireGuard, `ENDPOINT_IP` chooses a peer address, not a guaranteed egress IP. Rotating it cannot promise distinct IP ranges. With MASQUE, endpoint selection is handled by MicroWARP/usque. The check action queries `api.ipify.org` and `api6.ipify.org` through each SOCKS instance and returns per-family connection errors when a check fails. **Đổi IP / Reset keys** registers the identity again using a fresh persistent volume; Cloudflare may rate-limit new registrations, and a different egress IP is not guaranteed.
 
 MicroWARP supports dual-stack tunnel egress. IPv6 client connectivity also depends on the Ubuntu host's IPv6 and Docker network configuration. SOCKS5 instances require credentials and do not enable unauthenticated proxy access.
