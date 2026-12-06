@@ -238,12 +238,34 @@ def sync_warp_license(proxy_id, action, license_key=None, proxy=None):
     if action == "set" and license_key not in account.stdout:
         raise HTTPException(502, "usque accepted the license command but the account does not report the supplied license")
 
+    update_masque_h2_endpoint(proxy_id, premium=action == "set")
+
     docker("restart", proxy_id)
     state = docker("inspect", "-f", "{{.State.Status}}", proxy_id, check=False).stdout.strip()
     if state != "running":
         raise HTTPException(502, "WARP+ license was applied, but the proxy did not return to running state")
     if action == "set":
         wait_for_proxy_ipv4(proxy_id, proxy)
+
+
+def update_masque_h2_endpoint(proxy_id, premium):
+    if premium:
+        replacements = (
+            "s/162[.]159[.]198[.]2/162.159.199.2/g",
+            "s/2606:4700:103::2/2606:4700:104::2/g",
+        )
+    else:
+        replacements = (
+            "s/162[.]159[.]199[.]2/162.159.198.2/g",
+            "s/2606:4700:104::2/2606:4700:103::2/g",
+        )
+    command = ["exec", proxy_id, "sed", "-i"]
+    for replacement in replacements:
+        command.extend(["-e", replacement])
+    command.append("/etc/wireguard/masque-config.json")
+    result = docker(*command, check=False)
+    if result.returncode != 0:
+        raise HTTPException(502, "Could not update the MASQUE HTTP/2 endpoint for this account type")
 
 
 def wait_for_proxy_ipv4(proxy_id, proxy=None, attempts=12):
