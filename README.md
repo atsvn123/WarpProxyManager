@@ -55,17 +55,21 @@ The API does not require a token. `GET /api/config` returns configured endpoints
 ```bash
 curl http://127.0.0.1:8080/api/proxies
 curl -X POST -H 'Content-Type: application/json' \
-  -d '{"name":"edge-1","port":10080,"ipv6":true}' http://127.0.0.1:8080/api/proxies
+  -d '{"name":"edge-1","port":10080,"ipv6":true,"warp_license":"YOUR_WARP_PLUS_LICENSE"}' http://127.0.0.1:8080/api/proxies
+curl -X PUT -H 'Content-Type: application/json' \
+  -d '{"name":"edge-renamed","port":10081,"ipv6":true,"warp_license":"NEW_LICENSE"}' http://127.0.0.1:8080/api/proxies/warp-ID
 curl -X POST http://127.0.0.1:8080/api/proxies/warp-ID/check
 curl -X POST http://127.0.0.1:8080/api/proxies/warp-ID/rotate
 curl -X DELETE http://127.0.0.1:8080/api/proxies/warp-ID
 ```
 
-Create body fields: `name`, required unique `port` (`1024-65535`), optional `username` and `password` (random strong credentials by default), `ipv6` (default true), and optional `endpoint` from the configured pool. Set `WARP_ENDPOINTS` in `.env` to customize that pool. OpenAPI docs are at `/docs`. Invalid input returns HTTP 422 with field-level validation details; Docker failures return an HTTP error with Docker's message.
+Create body fields: `name`, required unique `port` (`1024-65535`), optional `username` and `password` (random strong credentials by default), optional `warp_license`, `ipv6` (default true), and optional `endpoint` from the configured pool. The WARP+ license is stored per proxy and passed to MicroWARP as `WARP_LICENSE`; list responses only reveal whether a license is configured, never its value. Set `WARP_ENDPOINTS` in `.env` to customize that pool. OpenAPI docs are at `/docs`. Invalid input returns HTTP 422 with field-level validation details; Docker failures return an HTTP error with Docker's message.
+
+The dashboard's edit action updates proxy name, public port, IPv6, and WARP+ license, then recreates the container on the same persistent tunnel volume. Leave the license field empty to keep the saved license; select **Xóa license đã lưu** to remove it. If container recreation fails, the API attempts to restore the previous container configuration.
 
 Set `PUBLIC_HOST` in `.env` to the public IPv4 address or DNS name users should connect to. If unset, the panel detects the server's public IPv4 at startup and uses the incoming public host when available. The dashboard displays each SOCKS5 URL with its resolved host and has a copy fallback for browsers without Clipboard API access.
 
-MASQUE is the default because it avoids the WireGuard UDP transport. Defaults are `MASQUE_PROXY_MODE=socks` (full TCP+UDP SOCKS), `MASQUE_HTTP2=1` (HTTP/2 fallback), and `USQUE_DEVICE_NAME` set per instance to its configured proxy name. MASQUE uses more memory than WireGuard. Existing instances are recreated automatically with the configured tunnel protocol when the panel starts, preserving their named `/etc/wireguard` volumes. With MASQUE enabled, endpoint rotation is disabled because `ENDPOINT_IP` is a WireGuard setting. The **Đổi IP / Reset keys** action makes a fresh identity volume, registers it, and waits for working IPv4 egress before reporting the old/new address. Cloudflare may rate-limit new registrations and may assign the same egress IPv4 again. The old identity is retained and the old proxy restored if the new container fails to provide IPv4 egress.
+MASQUE is the default because it avoids the WireGuard UDP transport. Defaults are `MASQUE_PROXY_MODE=socks` (full TCP+UDP SOCKS), `MASQUE_HTTP2=1` (HTTP/2 fallback), and `USQUE_DEVICE_NAME` set per instance to its configured proxy name. MASQUE uses more memory than WireGuard. Existing instances are recreated automatically with the configured tunnel protocol when the panel starts, preserving their named `/etc/wireguard` volumes. With MASQUE enabled, endpoint rotation is disabled because `ENDPOINT_IP` is a WireGuard setting. **Reset IP** restarts the client/container while preserving the existing identity and license. **Deep Reset** creates a fresh identity volume, registers a new device, and waits for working IPv4 egress before reporting the old/new address. Cloudflare may rate-limit new registrations and may assign the same egress IPv4 again. The old identity is retained and the old proxy restored if the new container fails to provide IPv4 egress.
 
 The proxy list supports per-instance selection and select-all, with bulk test (shows IP/region per row and copies the report), bulk copy of SOCKS5 URLs, and bulk delete. Each long-running action shows progress. Bulk generation is available in the UI and at `POST /api/proxies/bulk` with `name_prefix`, `start_port`, `count` (1-100), and optional `ipv6`/`endpoint`; it reports success or failure per port.
 
@@ -74,11 +78,11 @@ Example bulk request:
 ```bash
 curl -X POST http://127.0.0.1:8080/api/proxies/bulk \
   -H 'Content-Type: application/json' \
-  -d '{"name_prefix":"edge","start_port":10800,"count":10,"ipv6":true}'
+  -d '{"name_prefix":"edge","start_port":10800,"count":10,"ipv6":true,"warp_license":"YOUR_WARP_PLUS_LICENSE"}'
 ```
 
 ## Tunnel behavior
 
-With WireGuard, `ENDPOINT_IP` chooses a peer address, not a guaranteed egress IP. Rotating it cannot promise distinct IP ranges. With MASQUE, endpoint selection is handled by MicroWARP/usque. The check action queries `api.ipify.org` and `api6.ipify.org` through each SOCKS instance and returns per-family connection errors when a check fails. **Đổi IP / Reset keys** registers the identity again using a fresh persistent volume; Cloudflare may rate-limit new registrations, and a different egress IP is not guaranteed.
+With WireGuard, `ENDPOINT_IP` chooses a peer address, not a guaranteed egress IP. Rotating it cannot promise distinct IP ranges. With MASQUE, endpoint selection is handled by MicroWARP/usque. The check action queries `api.ipify.org` and `api6.ipify.org` through each SOCKS instance and returns per-family connection errors when a check fails. Reset IP reconnects without changing identity; Deep Reset registers an identity using a fresh persistent volume. Cloudflare may rate-limit new registrations, and a different egress IP is not guaranteed.
 
 MicroWARP supports dual-stack tunnel egress. IPv6 client connectivity also depends on the Ubuntu host's IPv6 and Docker network configuration. SOCKS5 instances require credentials and do not enable unauthenticated proxy access.

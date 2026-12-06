@@ -74,12 +74,14 @@ async def lifespan(_app):
     except HTTPException as exc:
         logger.error("Docker is unavailable during startup: %s", exc.detail)
     with db() as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS proxies (id TEXT PRIMARY KEY, name TEXT NOT NULL, port INTEGER UNIQUE NOT NULL, username TEXT NOT NULL, password TEXT NOT NULL, endpoint TEXT NOT NULL, ipv6 INTEGER NOT NULL DEFAULT 1, volume TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        conn.execute("CREATE TABLE IF NOT EXISTS proxies (id TEXT PRIMARY KEY, name TEXT NOT NULL, port INTEGER UNIQUE NOT NULL, username TEXT NOT NULL, password TEXT NOT NULL, endpoint TEXT NOT NULL, ipv6 INTEGER NOT NULL DEFAULT 1, volume TEXT, warp_license TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
         columns = {row[1] for row in conn.execute("PRAGMA table_info(proxies)")}
         if "ipv6" not in columns:
             conn.execute("ALTER TABLE proxies ADD COLUMN ipv6 INTEGER NOT NULL DEFAULT 1")
         if "volume" not in columns:
             conn.execute("ALTER TABLE proxies ADD COLUMN volume TEXT")
+        if "warp_license" not in columns:
+            conn.execute("ALTER TABLE proxies ADD COLUMN warp_license TEXT")
     reconcile_tunnel_protocol()
     yield
 
@@ -108,6 +110,7 @@ class CreateProxy(BaseModel):
     password: str | None = Field(default=None, min_length=12, max_length=128)
     ipv6: bool = True
     endpoint: str | None = None
+    warp_license: str | None = Field(default=None, max_length=128)
 
 
 class BulkCreate(BaseModel):
@@ -116,6 +119,15 @@ class BulkCreate(BaseModel):
     count: int = Field(ge=1, le=100)
     ipv6: bool = True
     endpoint: str | None = None
+    warp_license: str | None = Field(default=None, max_length=128)
+
+
+class EditProxy(BaseModel):
+    name: str = Field(min_length=1, max_length=48)
+    port: int = Field(ge=PROXY_PORT_MIN, le=PROXY_PORT_MAX)
+    ipv6: bool
+    warp_license: str | None = Field(default=None, max_length=128)
+    clear_warp_license: bool = False
 
 
 def public_host(request: Request) -> str:
@@ -144,6 +156,13 @@ def proxy_connect(row, host):
     return f"socks5://{row['username']}:{row['password']}@{host}:{row['port']}"
 
 
+def public_proxy(row, host):
+    result = {key: value for key, value in dict(row).items() if key != "warp_license"}
+    result["has_warp_license"] = bool(row["warp_license"])
+    result["connect"] = proxy_connect(row, host)
+    return result
+
+
 def create_one(body: CreateProxy):
     endpoint = body.endpoint or (ENDPOINTS[0] if ENDPOINTS else "")
     if not endpoint:
@@ -155,11 +174,11 @@ def create_one(body: CreateProxy):
             raise ValueError()
     except ValueError as exc:
         raise HTTPException(400, "Endpoint must be an IP address and port, for example 162.159.192.1:2408") from exc
-    row = {"id": "warp-" + secrets.token_hex(5), "name": body.name, "port": body.port, "username": body.username or secrets.token_urlsafe(8), "password": body.password or secrets.token_urlsafe(18), "endpoint": endpoint, "ipv6": int(body.ipv6), "volume": "warp-" + secrets.token_hex(8)}
+    row = {"id": "warp-" + secrets.token_hex(5), "name": body.name, "port": body.port, "username": body.username or secrets.token_urlsafe(8), "password": body.password or secrets.token_urlsafe(18), "endpoint": endpoint, "ipv6": int(body.ipv6), "volume": "warp-" + secrets.token_hex(8), "warp_license": body.warp_license.strip() if body.warp_license else None}
     with db() as conn:
         if conn.execute("SELECT 1 FROM proxies WHERE port=?", (body.port,)).fetchone():
             raise HTTPException(409, f"Port {body.port} is already assigned")
-        conn.execute("INSERT INTO proxies(id,name,port,username,password,endpoint,ipv6,volume) VALUES (:id,:name,:port,:username,:password,:endpoint,:ipv6,:volume)", row)
+        conn.execute("INSERT INTO proxies(id,name,port,username,password,endpoint,ipv6,volume,warp_license) VALUES (:id,:name,:port,:username,:password,:endpoint,:ipv6,:volume,:warp_license)", row)
     try:
         docker(*container_args(row, body.ipv6))
     except HTTPException:
@@ -175,7 +194,7 @@ def container_args(row, ipv6=True):
     if ipv6:
         args.extend(["-p", f"[::]:{row['port']}:1080"])
     volume = row["volume"] or f"{row['id']}-data"
-    args.extend(["-v", f"{volume}:/etc/wireguard", "-e", f"SOCKS_USER={row['username']}", "-e", f"SOCKS_PASS={row['password']}", "-e", f"ENABLE_IPV6={'1' if ipv6 else '0'}", "-e", f"TUNNEL_PROTOCOL={protocol}", "-e", f"MASQUE_PROXY_MODE={MASQUE_PROXY_MODE}", "-e", f"MASQUE_HTTP2={MASQUE_HTTP2}", "-e", f"USQUE_DEVICE_NAME={row['name']}", "-e", f"ENDPOINT_IP={row['endpoint']}", IMAGE])
+    args.extend(["-v", f"{volume}:/etc/wireguard", "-e", f"SOCKS_USER={row['username']}", "-e", f"SOCKS_PASS={row['password']}", "-e", f"ENABLE_IPV6={'1' if ipv6 else '0'}", "-e", f"TUNNEL_PROTOCOL={protocol}", "-e", f"MASQUE_PROXY_MODE={MASQUE_PROXY_MODE}", "-e", f"MASQUE_HTTP2={MASQUE_HTTP2}", "-e", f"USQUE_DEVICE_NAME={row['name']}", "-e", f"WARP_LICENSE={row.get('warp_license') or ''}", "-e", f"ENDPOINT_IP={row['endpoint']}", IMAGE])
     return args
 
 
@@ -223,16 +242,54 @@ def list_proxies(request: Request):
             inspect = docker("inspect", "-f", "{{.State.Status}}", row["id"], check=False)
             status = inspect.stdout.strip() or "not-found"
         except HTTPException as exc:
-            result.append({**dict(row), "status": "docker-unavailable", "protocol": TUNNEL_PROTOCOL, "error": exc.detail, "connect": proxy_connect(row, host)})
+            result.append({**public_proxy(row, host), "status": "docker-unavailable", "protocol": TUNNEL_PROTOCOL, "error": exc.detail})
             continue
-        result.append({**dict(row), "status": status, "protocol": TUNNEL_PROTOCOL, "connect": proxy_connect(row, host)})
+        result.append({**public_proxy(row, host), "status": status, "protocol": TUNNEL_PROTOCOL})
     return result
 
 
 @app.post("/api/proxies", status_code=201)
 def create_proxy(body: CreateProxy, request: Request):
     row = create_one(body)
-    return {**row, "status": "running", "protocol": TUNNEL_PROTOCOL, "connect": proxy_connect(row, public_host(request))}
+    return {**public_proxy(row, public_host(request)), "status": "running", "protocol": TUNNEL_PROTOCOL}
+
+
+@app.put("/api/proxies/{proxy_id}")
+def edit_proxy(proxy_id: str, body: EditProxy, request: Request):
+    with db() as conn:
+        existing = conn.execute("SELECT * FROM proxies WHERE id=?", (proxy_id,)).fetchone()
+        if not existing:
+            raise HTTPException(404, "Proxy not found")
+        collision = conn.execute("SELECT id FROM proxies WHERE port=? AND id<>?", (body.port, proxy_id)).fetchone()
+        if collision:
+            raise HTTPException(409, f"Port {body.port} is already assigned")
+    old = dict(existing)
+    updated = {**old, "name": body.name.strip(), "port": body.port, "ipv6": int(body.ipv6)}
+    if body.clear_warp_license:
+        updated["warp_license"] = None
+    elif body.warp_license and body.warp_license.strip():
+        updated["warp_license"] = body.warp_license.strip()
+    if not updated["name"]:
+        raise HTTPException(422, "Name cannot be blank")
+    set_proxy_operation(proxy_id, "restarting", "Applying proxy settings and restarting container")
+    docker("rm", "-f", proxy_id, check=False)
+    try:
+        docker(*container_args(updated, bool(updated["ipv6"])))
+    except HTTPException as exc:
+        docker("rm", "-f", proxy_id, check=False)
+        try:
+            docker(*container_args(old, bool(old["ipv6"])))
+        except HTTPException as restore_error:
+            logger.error("Failed restoring %s after edit: %s", proxy_id, restore_error.detail)
+        set_proxy_operation(proxy_id, "error", f"Edit failed; previous configuration restored. {exc.detail}")
+        raise HTTPException(exc.status_code, f"Update failed; previous settings were restored. {exc.detail}") from exc
+    with db() as conn:
+        conn.execute("UPDATE proxies SET name=?,port=?,ipv6=?,warp_license=? WHERE id=?", (updated["name"], updated["port"], updated["ipv6"], updated["warp_license"], proxy_id))
+    set_proxy_operation(proxy_id, "live", "Settings updated and container restarted")
+    response = {key: value for key, value in updated.items() if key != "warp_license"}
+    response["has_warp_license"] = bool(updated["warp_license"])
+    response.update({"status": "running", "protocol": TUNNEL_PROTOCOL, "connect": proxy_connect(updated, public_host(request))})
+    return response
 
 
 @app.post("/api/proxies/bulk", status_code=201)
@@ -244,8 +301,8 @@ def bulk_create(body: BulkCreate, request: Request):
     for index in range(body.count):
         port = body.start_port + index
         try:
-            row = create_one(CreateProxy(name=f"{body.name_prefix}-{index + 1}", port=port, ipv6=body.ipv6, endpoint=body.endpoint))
-            results.append({**row, "status": "running", "protocol": TUNNEL_PROTOCOL, "connect": proxy_connect(row, host)})
+            row = create_one(CreateProxy(name=f"{body.name_prefix}-{index + 1}", port=port, ipv6=body.ipv6, endpoint=body.endpoint, warp_license=body.warp_license))
+            results.append({**public_proxy(row, host), "status": "running", "protocol": TUNNEL_PROTOCOL})
         except HTTPException as exc:
             results.append({"port": port, "name": f"{body.name_prefix}-{index + 1}", "status": "error", "error": exc.detail})
     return {"created": sum(result["status"] == "running" for result in results), "failed": sum(result["status"] == "error" for result in results), "results": results}
@@ -326,6 +383,25 @@ def reset_keys(proxy_id: str):
     return {"id": proxy_id, "status": "restarted", "protocol": TUNNEL_PROTOCOL, "previous_ipv4": old_ipv4, "ipv4": new_ipv4, "ipv4_changed": old_ipv4 is not None and old_ipv4 != new_ipv4, "message": "New tunnel keys registered and IPv4 egress verified"}
 
 
+@app.post("/api/proxies/{proxy_id}/reconnect")
+def reconnect_proxy(proxy_id: str):
+    with db() as conn:
+        row = conn.execute("SELECT id FROM proxies WHERE id=?", (proxy_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Proxy not found")
+    set_proxy_operation(proxy_id, "reconnecting", "Disconnecting and reconnecting with existing identity")
+    try:
+        docker("restart", proxy_id)
+        state = docker("inspect", "-f", "{{.State.Status}}", proxy_id, check=False).stdout.strip()
+        if state != "running":
+            raise HTTPException(502, f"Proxy did not return to running state: {state or 'unknown'}")
+    except HTTPException as exc:
+        set_proxy_operation(proxy_id, "error", str(exc.detail))
+        raise
+    set_proxy_operation(proxy_id, "live", "Reconnected using existing WARP identity")
+    return {"id": proxy_id, "status": "reconnected", "protocol": TUNNEL_PROTOCOL, "message": "Client reconnected; existing identity retained"}
+
+
 def set_proxy_operation(proxy_id, state, message=""):
     with PROXY_OPERATIONS_LOCK:
         PROXY_OPERATIONS[proxy_id] = {"state": state, "message": message, "updated_at": time.time()}
@@ -341,7 +417,7 @@ def proxy_status():
     for row in rows:
         proxy_id = row["id"]
         operation = operations.get(proxy_id)
-        if operation and operation["state"] in {"resetting", "checking", "rotating", "deleting"}:
+        if operation and operation["state"] in {"resetting", "reconnecting", "checking", "rotating", "deleting"}:
             state = operation["state"]
         else:
             inspect = docker("inspect", "-f", "{{.State.Status}}", proxy_id, check=False)
