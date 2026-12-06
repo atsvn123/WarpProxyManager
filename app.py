@@ -124,7 +124,7 @@ class BulkCreate(BaseModel):
     ipv6: bool = True
     endpoint: str | None = None
     warp_license: str | None = Field(default=None, max_length=128)
-    upstream_proxy: str | None = Field(default=None, max_length=2048)
+    upstream_proxy: str | None = Field(default=None, max_length=100000)
 
 
 class EditProxy(BaseModel):
@@ -163,6 +163,16 @@ def validate_upstream_proxy(value):
     return value
 
 
+def upstream_proxy_display(value):
+    if not value:
+        return None
+    parsed = urllib.parse.urlsplit(value)
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parsed.scheme}://{host}:{parsed.port}"
+
+
 def public_host(request: Request) -> str:
     if PUBLIC_HOST:
         configured = PUBLIC_HOST.strip("[]")
@@ -193,6 +203,7 @@ def public_proxy(row, host):
     result = {key: value for key, value in dict(row).items() if key not in {"warp_license", "upstream_proxy"}}
     result["has_warp_license"] = bool(row["warp_license"])
     result["has_upstream_proxy"] = bool(row["upstream_proxy"])
+    result["upstream_proxy_display"] = upstream_proxy_display(row["upstream_proxy"])
     result["connect"] = proxy_connect(row, host)
     return result
 
@@ -335,23 +346,27 @@ def wait_for_proxy_ipv4(proxy_id, proxy=None, attempts=12):
 
 
 def probe_socks_egress(row, version, quick=False):
-    family_flag = f"-{version}"
+    family_flag = [f"-{version}"] if version == 4 else []
     proxy_url = f"host.docker.internal:{row['port']}"
     auth = f"{row['username']}:{row['password']}"
-    probes = (("https://api.ipify.org", False),) if quick else (
-        ("https://api.ipify.org", False),
+    address_url = "https://api6.ipify.org" if version == 6 else "https://api.ipify.org"
+    probes = ((address_url, False),) if quick or version == 6 else (
+        (address_url, False),
         ("https://www.cloudflare.com/cdn-cgi/trace", True),
     )
     errors = []
     for attempt in range(1 if quick else 2):
         for url, is_trace in probes:
             timeout = "5" if quick else "8"
-            command = ["curl", family_flag, "-fsS", "--max-time", timeout, "--socks5-hostname", proxy_url, "-U", auth, url]
+            command = ["curl", *family_flag, "-fsS", "--max-time", timeout, "--socks5-hostname", proxy_url, "-U", auth, url]
             try:
                 response = subprocess.run(command, check=True, capture_output=True, text=True, timeout=int(timeout) + 2).stdout.strip()
                 if is_trace:
                     response = next((line[3:] for line in response.splitlines() if line.startswith("ip=")), "")
-                return str(ipaddress.ip_address(response)), None
+                address = ipaddress.ip_address(response)
+                if address.version != version:
+                    raise ValueError()
+                return str(address), None
             except subprocess.CalledProcessError as exc:
                 errors.append((exc.stderr.strip() or exc.stdout.strip() or "SOCKS5 request failed")[-300:])
             except subprocess.TimeoutExpired:
@@ -488,6 +503,7 @@ def edit_proxy(proxy_id: str, body: EditProxy, request: Request):
     response = {key: value for key, value in updated.items() if key not in {"warp_license", "upstream_proxy"}}
     response["has_warp_license"] = bool(updated["warp_license"])
     response["has_upstream_proxy"] = bool(updated["upstream_proxy"])
+    response["upstream_proxy_display"] = upstream_proxy_display(updated["upstream_proxy"])
     response.update({"status": "running", "protocol": TUNNEL_PROTOCOL, "connect": proxy_connect(updated, public_host(request))})
     return response
 
@@ -498,10 +514,14 @@ def bulk_create(body: BulkCreate, request: Request):
         raise HTTPException(422, f"Port range exceeds configured maximum {PROXY_PORT_MAX}")
     results = []
     host = public_host(request)
+    upstreams = [validate_upstream_proxy(line) for line in (body.upstream_proxy or "").splitlines() if line.strip()]
+    if upstreams and TUNNEL_PROTOCOL != "masque":
+        raise HTTPException(400, "SOCKS5 upstream routing is supported only with the MASQUE/usque tunnel")
     for index in range(body.count):
         port = body.start_port + index
         try:
-            row = create_one(CreateProxy(name=f"{body.name_prefix}-{index + 1}", port=port, ipv6=body.ipv6, endpoint=body.endpoint, warp_license=body.warp_license, upstream_proxy=body.upstream_proxy))
+            upstream_proxy = upstreams[index % len(upstreams)] if upstreams else None
+            row = create_one(CreateProxy(name=f"{body.name_prefix}-{index + 1}", port=port, ipv6=body.ipv6, endpoint=body.endpoint, warp_license=body.warp_license, upstream_proxy=upstream_proxy))
             results.append({**public_proxy(row, host), "status": "running", "protocol": TUNNEL_PROTOCOL, "warp_plus_bound": bool(row["warp_license"])})
         except HTTPException as exc:
             results.append({"port": port, "name": f"{body.name_prefix}-{index + 1}", "status": "error", "error": exc.detail})

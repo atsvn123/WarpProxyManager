@@ -63,7 +63,7 @@ curl -X POST http://127.0.0.1:8080/api/proxies/warp-ID/rotate
 curl -X DELETE http://127.0.0.1:8080/api/proxies/warp-ID
 ```
 
-Create body fields: `name`, required unique `port` (`1024-65535`), optional `username` and `password` (random strong credentials by default), optional `warp_license`, optional `upstream_proxy`, `ipv6` (default true), and optional `endpoint` from the configured pool. For MASQUE, the panel applies a supplied WARP+ license using `usque account set <KEY>` after the identity is registered, and fails the create/update operation if binding fails. Upstream accepts `socks5://` or `socks5h://` URLs, with optional URL-encoded credentials. For an upstream, usque's HTTP/2 transport is enabled so Cloudflare registration, license requests, and the MASQUE connection all travel through the SOCKS5 server using TCP; QUIC/HTTP3 cannot be carried by a regular SOCKS5 CONNECT proxy. The upstream URL and credentials are stored per proxy and never returned by the API. Set `WARP_ENDPOINTS` in `.env` to customize that pool. OpenAPI docs are at `/docs`. Invalid input returns HTTP 422 with field-level validation details; Docker failures return an HTTP error with Docker's message.
+Create body fields: `name`, required unique `port` (`1024-65535`), optional `username` and `password` (random strong credentials by default), optional `warp_license`, optional `upstream_proxy`, `ipv6` (default true), and optional `endpoint` from the configured pool. For MASQUE, the panel applies a supplied WARP+ license using `usque account set <KEY>` after the identity is registered, and fails the create/update operation if binding fails. Upstream accepts `socks5://` or `socks5h://` URLs, with optional URL-encoded credentials. For an upstream, usque's HTTP/2 transport is enabled so Cloudflare registration, license requests, and the MASQUE connection all travel through the SOCKS5 server using TCP; QUIC/HTTP3 cannot be carried by a regular SOCKS5 CONNECT proxy. The upstream URL and credentials are stored per proxy and never returned by the API; the dashboard only displays its scheme, host, and port. Set `WARP_ENDPOINTS` in `.env` to customize that pool. OpenAPI docs are at `/docs`. Invalid input returns HTTP 422 with field-level validation details; Docker failures return an HTTP error with Docker's message.
 
 The dashboard's edit action updates proxy name, public port, IPv6, WARP+ license, and SOCKS5 upstream, then recreates the container on the same persistent tunnel volume. Leave the license or upstream field empty to keep the saved value; select the corresponding clear checkbox to remove it. If container recreation fails, the API attempts to restore the previous container configuration.
 
@@ -73,12 +73,12 @@ MASQUE is the default because it avoids the WireGuard UDP transport. Defaults ar
 
 The proxy list supports per-instance selection and select-all, with bulk test (shows IP/region per row and copies the report), bulk copy of SOCKS5 URLs, and bulk delete. Each long-running action shows progress. Bulk generation is available in the UI and at `POST /api/proxies/bulk` with `name_prefix`, `start_port`, `count` (1-100), and optional `ipv6`/`endpoint`; it reports success or failure per port.
 
-Example bulk request with one upstream shared by all created instances:
+Example bulk request with multiple upstreams. Entries are assigned round-robin, keeping instance counts per upstream balanced to within one:
 
 ```bash
 curl -X POST http://127.0.0.1:8080/api/proxies/bulk \
   -H 'Content-Type: application/json' \
-  -d '{"name_prefix":"edge","start_port":10800,"count":10,"ipv6":true,"warp_license":"YOUR_WARP_PLUS_LICENSE","upstream_proxy":"socks5h://user:password@proxy.example:1080"}'
+  -d '{"name_prefix":"edge","start_port":10800,"count":5,"ipv6":true,"upstream_proxy":"socks5h://user:password@proxy-a.example:1080\nsocks5://user:password@proxy-b.example:1080"}'
 ```
 
 ## Tunnel behavior

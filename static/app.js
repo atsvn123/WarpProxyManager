@@ -200,7 +200,7 @@ function renderProxy(proxy) {
     text('div', proxy.protocol === 'masque' ? 'Tunnel MASQUE' : `Endpoint ${proxy.endpoint}`, 'proxy-meta'),
     text('div', proxy.ipv6 ? 'Dual-stack' : 'IPv4', 'proxy-meta')
   );
-  if (proxy.has_upstream_proxy) endpoint.append(text('div', 'Via SOCKS5 upstream', 'proxy-meta'));
+  if (proxy.has_upstream_proxy) endpoint.append(text('div', `SOCKS5 upstream ${proxy.upstream_proxy_display}`, 'proxy-meta'));
 
   const connect = document.createElement('div');
   connect.className = 'proxy-connect';
@@ -363,9 +363,10 @@ $('#create-form').onsubmit = async event => {
   const form = event.currentTarget;
   const values = new FormData(form);
   const bulk = !$('.bulk-fields').hidden;
+  const upstreamProxy = values.get('upstream_proxy')?.trim() || null;
   const body = bulk
-    ? { name_prefix: values.get('name_prefix'), start_port: Number(values.get('start_port')), count: Number(values.get('count')), ipv6: values.has('ipv6'), warp_license: values.get('warp_license') || null, upstream_proxy: values.get('upstream_proxy') || null }
-    : { name: values.get('name'), port: Number(values.get('port')), ipv6: values.has('ipv6'), warp_license: values.get('warp_license') || null, upstream_proxy: values.get('upstream_proxy') || null };
+    ? { name_prefix: values.get('name_prefix'), start_port: Number(values.get('start_port')), count: Number(values.get('count')), ipv6: values.has('ipv6'), warp_license: values.get('warp_license') || null, upstream_proxy: upstreamProxy }
+    : { name: values.get('name'), port: Number(values.get('port')), ipv6: values.has('ipv6'), warp_license: values.get('warp_license') || null, upstream_proxy: upstreamProxy };
   if (values.get('endpoint')) body.endpoint = values.get('endpoint');
   const submit = form.querySelector('.primary');
   setBusy(submit, true, 'Đang tạo proxy');
@@ -400,7 +401,7 @@ $('#edit-form').onsubmit = async event => {
     ipv6: values.has('ipv6'),
     warp_license: values.get('warp_license') || null,
     clear_warp_license: values.has('clear_warp_license'),
-    upstream_proxy: values.get('upstream_proxy') || null,
+    upstream_proxy: values.get('upstream_proxy')?.trim() || null,
     clear_upstream_proxy: values.has('clear_upstream_proxy')
   };
   const submit = form.querySelector('[type="submit"]');
