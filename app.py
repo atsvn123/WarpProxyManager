@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 DATA = Path(os.getenv("DATA_DIR", "/data"))
 DB = DATA / "proxies.sqlite3"
 IMAGE = os.getenv("MICROWARP_IMAGE", "ghcr.io/ccbkkb/microwarp:latest")
+TUN2SOCKS_IMAGE = os.getenv("TUN2SOCKS_IMAGE", "xjasonlyu/tun2socks:latest")
 ENDPOINTS = [x.strip() for x in os.getenv("WARP_ENDPOINTS", "162.159.192.1:2408,162.159.193.1:2408,188.114.96.1:2408,188.114.97.1:2408").split(",") if x.strip()]
 PROXY_PORT_MIN = int(os.getenv("PROXY_PORT_MIN", "1024"))
 PROXY_PORT_MAX = int(os.getenv("PROXY_PORT_MAX", "65535"))
@@ -230,11 +231,11 @@ def create_one(body: CreateProxy):
             raise HTTPException(409, f"Port {body.port} is already assigned")
         conn.execute("INSERT INTO proxies(id,name,port,username,password,endpoint,ipv6,volume,warp_license,upstream_proxy) VALUES (:id,:name,:port,:username,:password,:endpoint,:ipv6,:volume,:warp_license,:upstream_proxy)", row)
     try:
-        docker(*container_args(row, body.ipv6))
+        start_proxy_containers(row, body.ipv6)
         if row["warp_license"]:
             apply_warp_license(row["id"], row["warp_license"])
     except HTTPException:
-        docker("rm", "-f", row["id"], check=False)
+        remove_proxy_containers(row["id"])
         docker("volume", "rm", row["volume"], check=False)
         with db() as conn:
             conn.execute("DELETE FROM proxies WHERE id=?", (row["id"],))
@@ -246,16 +247,70 @@ def container_args(row, ipv6=True):
     protocol = TUNNEL_PROTOCOL
     upstream_proxy = row.get("upstream_proxy")
     masque_http2 = "1" if upstream_proxy else MASQUE_HTTP2
-    args = ["run", "-d", "--name", row["id"], "--restart", "unless-stopped", "--label", f"warp-manager.protocol={protocol}", "--cap-add", "NET_ADMIN", "--cap-add", "SYS_MODULE", "--sysctl", "net.ipv4.conf.all.src_valid_mark=1", "--sysctl", "net.ipv6.conf.all.disable_ipv6=0", "--sysctl", "net.ipv6.conf.default.disable_ipv6=0", "--sysctl", "net.ipv6.conf.all.forwarding=1", "-p", f"0.0.0.0:{row['port']}:1080"]
-    if ipv6:
-        args.extend(["-p", f"[::]:{row['port']}:1080"])
+    args = ["run", "-d", "--name", row["id"], "--restart", "unless-stopped", "--label", f"warp-manager.protocol={protocol}", "--label", f"warp-manager.upstream-tun={'1' if upstream_proxy else '0'}", "--cap-add", "NET_ADMIN", "--cap-add", "SYS_MODULE"]
+    if upstream_proxy:
+        args.extend(["--network", f"container:{tun2socks_name(row['id'])}"])
+    else:
+        args.extend(["--sysctl", "net.ipv4.conf.all.src_valid_mark=1", "--sysctl", "net.ipv6.conf.all.disable_ipv6=0", "--sysctl", "net.ipv6.conf.default.disable_ipv6=0", "--sysctl", "net.ipv6.conf.all.forwarding=1", "-p", f"0.0.0.0:{row['port']}:1080"])
+        if ipv6:
+            args.extend(["-p", f"[::]:{row['port']}:1080"])
     volume = row["volume"] or f"{row['id']}-data"
     args.extend(["-v", f"{volume}:/etc/wireguard", "-e", f"SOCKS_USER={row['username']}", "-e", f"SOCKS_PASS={row['password']}", "-e", f"ENABLE_IPV6={'1' if ipv6 else '0'}", "-e", f"TUNNEL_PROTOCOL={protocol}", "-e", f"MASQUE_PROXY_MODE={MASQUE_PROXY_MODE}", "-e", f"MASQUE_HTTP2={masque_http2}", "-e", f"USQUE_DEVICE_NAME={row['name']}", "-e", f"ENDPOINT_IP={row['endpoint']}"])
-    if upstream_proxy:
-        for variable in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
-            args.extend(["-e", f"{variable}={upstream_proxy}"])
     args.extend([IMAGE])
     return args
+
+
+def tun2socks_name(proxy_id):
+    return f"{proxy_id}-tun2socks"
+
+
+def tun2socks_args(row, ipv6=True):
+    mark = "0x22b"
+    extra_commands = (
+        f"iptables -t mangle -A PREROUTING -p tcp --dport 1080 -j CONNMARK --set-mark {mark}; "
+        f"iptables -t mangle -A OUTPUT -m connmark --mark {mark} -j MARK --set-mark {mark}; "
+        f"ip6tables -t mangle -A PREROUTING -p tcp --dport 1080 -j CONNMARK --set-mark {mark}; "
+        f"ip6tables -t mangle -A OUTPUT -m connmark --mark {mark} -j MARK --set-mark {mark}; "
+        f"ip -6 route replace default dev tun0 table {mark}; "
+        f"ip -6 rule add not fwmark {mark} table {mark}"
+    )
+    args = ["run", "-d", "--name", tun2socks_name(row["id"]), "--restart", "unless-stopped", "--label", "warp-manager.role=tun2socks", "--cap-add", "NET_ADMIN", "--device", "/dev/net/tun:/dev/net/tun", "--sysctl", "net.ipv4.conf.all.src_valid_mark=1", "--sysctl", "net.ipv6.conf.all.disable_ipv6=0", "--sysctl", "net.ipv6.conf.default.disable_ipv6=0", "-e", f"PROXY={row['upstream_proxy']}", "-e", "TUN=tun0", "-e", "ADDR=198.18.0.1/15", "-e", f"FWMARK={mark}", "-e", f"EXTRA_COMMANDS={extra_commands}", "-p", f"0.0.0.0:{row['port']}:1080"]
+    if ipv6:
+        args.extend(["-p", f"[::]:{row['port']}:1080"])
+    args.append(TUN2SOCKS_IMAGE)
+    return args
+
+
+def start_proxy_containers(row, ipv6=True):
+    tun_name = None
+    if row.get("upstream_proxy"):
+        tun_name = tun2socks_name(row["id"])
+        docker("rm", "-f", tun_name, check=False)
+    try:
+        if tun_name:
+            docker(*tun2socks_args(row, ipv6))
+            state = docker("inspect", "-f", "{{.State.Status}}", tun_name, check=False).stdout.strip()
+            if state != "running":
+                raise HTTPException(502, "tun2socks upstream sidecar did not start; check /dev/net/tun and upstream SOCKS5 connectivity")
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                ready = docker("exec", tun_name, "ip", "link", "show", "tun0", check=False)
+                if ready.returncode == 0:
+                    break
+                time.sleep(0.5)
+            else:
+                raise HTTPException(504, "tun2socks did not finish configuring its TUN interface")
+        docker(*container_args(row, ipv6))
+    except HTTPException:
+        docker("rm", "-f", row["id"], check=False)
+        if tun_name:
+            docker("rm", "-f", tun_name, check=False)
+        raise
+
+
+def remove_proxy_containers(proxy_id):
+    docker("rm", "-f", proxy_id, check=False)
+    docker("rm", "-f", tun2socks_name(proxy_id), check=False)
 
 
 def apply_warp_license(proxy_id, license_key, proxy=None):
@@ -405,13 +460,17 @@ def reconcile_tunnel_protocol():
     for row in rows:
         try:
             current = docker("inspect", "-f", '{{ index .Config.Labels "warp-manager.protocol" }}', row["id"], check=False).stdout.strip()
-            if current == TUNNEL_PROTOCOL:
+            current_upstream_tun = docker("inspect", "-f", '{{ index .Config.Labels "warp-manager.upstream-tun" }}', row["id"], check=False).stdout.strip()
+            proxy_state = docker("inspect", "-f", "{{.State.Status}}", row["id"], check=False).stdout.strip()
+            tun_state = docker("inspect", "-f", "{{.State.Status}}", tun2socks_name(row["id"]), check=False).stdout.strip() if row["upstream_proxy"] else "not-required"
+            expected_upstream_tun = "1" if row["upstream_proxy"] else "0"
+            if current == TUNNEL_PROTOCOL and proxy_state == "running" and current_upstream_tun == expected_upstream_tun and tun_state in {"running", "not-required"}:
                 continue
             logger.info("Recreating %s with %s tunnel", row["id"], TUNNEL_PROTOCOL)
-            docker("rm", "-f", row["id"], check=False)
+            remove_proxy_containers(row["id"])
             compatible_row = dict(row)
             compatible_row["volume"] = row["volume"] or f"{row['id']}-data"
-            docker(*container_args(compatible_row, bool(row["ipv6"])))
+            start_proxy_containers(compatible_row, bool(row["ipv6"]))
             if not row["volume"]:
                 with db() as conn:
                     conn.execute("UPDATE proxies SET volume=? WHERE id=?", (compatible_row["volume"], row["id"]))
@@ -480,17 +539,17 @@ def edit_proxy(proxy_id: str, body: EditProxy, request: Request):
     if not updated["name"]:
         raise HTTPException(422, "Name cannot be blank")
     set_proxy_operation(proxy_id, "restarting", "Applying proxy settings and restarting container")
-    docker("rm", "-f", proxy_id, check=False)
+    remove_proxy_containers(proxy_id)
     try:
-        docker(*container_args(updated, bool(updated["ipv6"])))
+        start_proxy_containers(updated, bool(updated["ipv6"]))
         if updated["warp_license"]:
             apply_warp_license(proxy_id, updated["warp_license"], updated)
         elif old["warp_license"]:
             clear_warp_license(proxy_id, updated)
     except HTTPException as exc:
-        docker("rm", "-f", proxy_id, check=False)
+        remove_proxy_containers(proxy_id)
         try:
-            docker(*container_args(old, bool(old["ipv6"])))
+            start_proxy_containers(old, bool(old["ipv6"]))
             if old["warp_license"]:
                 apply_warp_license(proxy_id, old["warp_license"], old)
         except HTTPException as restore_error:
@@ -540,8 +599,8 @@ def rotate(proxy_id: str):
             raise HTTPException(404, "Proxy not found")
         offset = ENDPOINTS.index(row["endpoint"]) if row["endpoint"] in ENDPOINTS else -1
         endpoint = ENDPOINTS[(offset + 1) % len(ENDPOINTS)]
-    docker("rm", "-f", proxy_id, check=False)
-    docker(*container_args({**dict(row), "endpoint": endpoint}, bool(row["ipv6"])))
+    remove_proxy_containers(proxy_id)
+    start_proxy_containers({**dict(row), "endpoint": endpoint}, bool(row["ipv6"]))
     with db() as conn:
         conn.execute("UPDATE proxies SET endpoint=? WHERE id=?", (endpoint, proxy_id))
     return {"id": proxy_id, "endpoint": endpoint, "status": "restarted"}
@@ -564,10 +623,10 @@ def reset_keys(proxy_id: str):
         old_ipv4 = str(ipaddress.ip_address(previous.stdout.strip()))
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError):
         pass
-    docker("rm", "-f", proxy_id, check=False)
+    remove_proxy_containers(proxy_id)
     try:
         docker("volume", "create", new_volume)
-        docker(*container_args(proxy, bool(proxy["ipv6"])))
+        start_proxy_containers(proxy, bool(proxy["ipv6"]))
         if proxy["warp_license"]:
             apply_warp_license(proxy_id, proxy["warp_license"], proxy)
         deadline = time.monotonic() + 120
@@ -590,9 +649,9 @@ def reset_keys(proxy_id: str):
         else:
             raise HTTPException(504, "New tunnel did not provide working IPv4 egress within 120 seconds")
     except HTTPException as exc:
-        docker("rm", "-f", proxy_id, check=False)
+        remove_proxy_containers(proxy_id)
         try:
-            docker(*container_args({**proxy, "volume": old_volume}, bool(proxy["ipv6"])))
+            start_proxy_containers({**proxy, "volume": old_volume}, bool(proxy["ipv6"]))
             if proxy["warp_license"]:
                 apply_warp_license(proxy_id, proxy["warp_license"], {**proxy, "volume": old_volume})
         except HTTPException as restore_error:
@@ -615,7 +674,11 @@ def reconnect_proxy(proxy_id: str):
         raise HTTPException(404, "Proxy not found")
     set_proxy_operation(proxy_id, "reconnecting", "Disconnecting and reconnecting with existing identity")
     try:
-        docker("restart", proxy_id)
+        if row["upstream_proxy"]:
+            remove_proxy_containers(proxy_id)
+            start_proxy_containers(dict(row), bool(row["ipv6"]))
+        else:
+            docker("restart", proxy_id)
         state = docker("inspect", "-f", "{{.State.Status}}", proxy_id, check=False).stdout.strip()
         if state != "running":
             raise HTTPException(502, f"Proxy did not return to running state: {state or 'unknown'}")
@@ -660,7 +723,7 @@ def delete_proxy(proxy_id: str):
         if not row:
             raise HTTPException(404, "Proxy not found")
         conn.execute("DELETE FROM proxies WHERE id=?", (proxy_id,))
-    docker("rm", "-f", proxy_id, check=False)
+    remove_proxy_containers(proxy_id)
     docker("volume", "rm", (row["volume"] if row and row["volume"] else f"{proxy_id}-data"), check=False)
 
 

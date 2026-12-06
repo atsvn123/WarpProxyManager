@@ -45,6 +45,7 @@ if ! grep -q '^PROXY_PORT_MAX=' .env; then echo 'PROXY_PORT_MAX=65535' >> .env; 
 if grep -q '^WARP_TUNNEL_PROTOCOL=' .env; then sed -i 's/^WARP_TUNNEL_PROTOCOL=.*/WARP_TUNNEL_PROTOCOL=masque/' .env; else echo 'WARP_TUNNEL_PROTOCOL=masque' >> .env; fi
 if grep -q '^MASQUE_PROXY_MODE=' .env; then sed -i 's/^MASQUE_PROXY_MODE=.*/MASQUE_PROXY_MODE=socks/' .env; else echo 'MASQUE_PROXY_MODE=socks' >> .env; fi
 if grep -q '^MASQUE_HTTP2=' .env; then sed -i 's/^MASQUE_HTTP2=.*/MASQUE_HTTP2=1/' .env; else echo 'MASQUE_HTTP2=1' >> .env; fi
+if ! grep -q '^TUN2SOCKS_IMAGE=' .env; then echo 'TUN2SOCKS_IMAGE=xjasonlyu/tun2socks:latest' >> .env; fi
 sed -i '/^PANEL_TOKEN=/d' .env
 install -m 0755 firewall.sh /usr/local/sbin/warp-manager-firewall
 sed "s|/opt/WarpProxyManager/.env|${INSTALL_DIR}/.env|" warp-manager-firewall.service > /etc/systemd/system/warp-manager-firewall.service
