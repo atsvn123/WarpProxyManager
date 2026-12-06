@@ -247,6 +247,7 @@ function renderProxy(proxy) {
     form.elements.upstream_proxy.value = '';
     form.elements.upstream_proxy.disabled = false;
     form.elements.clear_upstream_proxy.checked = false;
+    form.elements.force_masque_quic.checked = Boolean(proxy.force_masque_quic);
     form.elements.ipv6.checked = Boolean(proxy.ipv6);
     $('#edit-progress').hidden = true;
     editDialog.showModal();
@@ -363,10 +364,13 @@ $('#create-form').onsubmit = async event => {
   const form = event.currentTarget;
   const values = new FormData(form);
   const bulk = !$('.bulk-fields').hidden;
-  const upstreamProxy = values.get('upstream_proxy')?.trim() || null;
   const body = bulk
-    ? { name_prefix: values.get('name_prefix'), start_port: Number(values.get('start_port')), count: Number(values.get('count')), ipv6: values.has('ipv6'), warp_license: values.get('warp_license') || null, upstream_proxy: upstreamProxy }
-    : { name: values.get('name'), port: Number(values.get('port')), ipv6: values.has('ipv6'), warp_license: values.get('warp_license') || null, upstream_proxy: upstreamProxy };
+    ? { name_prefix: values.get('name_prefix'), start_port: Number(values.get('start_port')), count: Number(values.get('count')) }
+    : { name: values.get('name'), port: Number(values.get('port')) };
+  body.ipv6 = values.has('ipv6');
+  body.warp_license = values.get('warp_license') || null;
+  body.upstream_proxy = values.get('upstream_proxy')?.trim() || null;
+  body.force_masque_quic = values.has('force_masque_quic');
   if (values.get('endpoint')) body.endpoint = values.get('endpoint');
   const submit = form.querySelector('.primary');
   setBusy(submit, true, 'Đang tạo proxy');
@@ -404,6 +408,7 @@ $('#edit-form').onsubmit = async event => {
     upstream_proxy: values.get('upstream_proxy')?.trim() || null,
     clear_upstream_proxy: values.has('clear_upstream_proxy')
   };
+  if (!form.elements.force_masque_quic.disabled) body.force_masque_quic = values.has('force_masque_quic');
   const submit = form.querySelector('[type="submit"]');
   setBusy(submit, true, 'Đang cập nhật');
   $('#edit-progress').hidden = false;
@@ -550,6 +555,10 @@ async function init() {
       $('#endpoint').append(option);
     }
     if (config.tunnel_protocol === 'masque') $('#endpoint-field').hidden = true;
+    for (const input of document.querySelectorAll('[name="force_masque_quic"]')) {
+      input.disabled = config.tunnel_protocol !== 'masque';
+      input.closest('.masque-quic-field').hidden = input.disabled;
+    }
   } catch (error) { toast(error.message); }
   await load();
   statusTimer = setInterval(refreshStates, 2000);
