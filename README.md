@@ -4,13 +4,13 @@ A lightweight Ubuntu panel for managing MicroWARP SOCKS5 instances. It provides 
 
 ## One-command installation
 
-Clone this repository on Ubuntu 22.04/24.04 and run:
+On a fresh Ubuntu 22.04/24.04 server, run this one-command bootstrap as root:
 
 ```bash
-sudo bash install.sh
+sudo bash -c 'apt-get update && apt-get install -y curl && curl -fsSL https://raw.githubusercontent.com/atsvn123/WarpProxyManager/main/setup.sh -o /tmp/warp-manager-setup.sh && bash /tmp/warp-manager-setup.sh'
 ```
 
-The installer installs Docker Engine if needed, generates a panel token, builds the panel, and starts it with Docker Compose restart policy. The panel binds to `127.0.0.1:8080` by default. Connect from your workstation with `ssh -L 8080:127.0.0.1:8080 user@server`, then visit http://127.0.0.1:8080. The token is printed during first install and stored in `/opt/warp-manager/.env`.
+Or, after cloning the repository, run `sudo bash setup.sh`. The bootstrap installs Git and Docker Engine if needed, clones or fast-forwards the repository at `/opt/WarpProxyManager`, generates a panel token, builds the panel, and starts it with Docker Compose restart policy. The panel binds to `127.0.0.1:8080` by default. Connect from your workstation with `ssh -L 8080:127.0.0.1:8080 user@server`, then visit http://127.0.0.1:8080. The token is printed during first install and stored in `/opt/WarpProxyManager/.env`.
 
 To bind on all interfaces, set `PANEL_BIND=0.0.0.0` in `/opt/warp-manager/.env`, restrict port 8080 at the firewall, and put the panel behind HTTPS authentication/reverse proxy. SOCKS proxy ports are published on all interfaces; use strong credentials and firewall rules appropriate to your clients.
 
