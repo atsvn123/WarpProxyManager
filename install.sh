@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-INSTALL_DIR="${WARP_MANAGER_DIR:-/opt/warp-manager}"
+INSTALL_DIR="${WARP_MANAGER_DIR:-/opt/WarpProxyManager}"
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [[ "${EUID}" -ne 0 ]]; then
@@ -22,7 +22,9 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 
 mkdir -p "$INSTALL_DIR"
-cp -a "$SOURCE_DIR"/. "$INSTALL_DIR"/
+if [[ "$SOURCE_DIR" != "$INSTALL_DIR" ]]; then
+  cp -a "$SOURCE_DIR"/. "$INSTALL_DIR"/
+fi
 cd "$INSTALL_DIR"
 if [[ ! -f .env ]]; then
   cp .env.example .env
@@ -32,6 +34,5 @@ if [[ ! -f .env ]]; then
 fi
 docker compose up -d --build
 echo
-echo "WARP Manager is running at http://127.0.0.1:8080"
-echo "Use an SSH tunnel to access remotely: ssh -L 8080:127.0.0.1:8080 <user>@<server>"
+echo "WARP Manager is running at http://<server-ip>:8080"
 echo "Manage service: cd ${INSTALL_DIR} && docker compose logs -f"

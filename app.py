@@ -18,6 +18,8 @@ DB = DATA / "proxies.sqlite3"
 IMAGE = os.getenv("MICROWARP_IMAGE", "ghcr.io/ccbkkb/microwarp:latest")
 ENDPOINTS = [x.strip() for x in os.getenv("WARP_ENDPOINTS", "162.159.192.1:2408,162.159.193.1:2408,188.114.96.1:2408,188.114.97.1:2408").split(",") if x.strip()]
 TOKEN = os.environ["PANEL_TOKEN"]
+PROXY_PORT_MIN = int(os.getenv("PROXY_PORT_MIN", "10000"))
+PROXY_PORT_MAX = int(os.getenv("PROXY_PORT_MAX", "20000"))
 
 
 @contextmanager
@@ -65,7 +67,7 @@ def authorize(authorization):
 
 class CreateProxy(BaseModel):
     name: str = Field(default="WARP proxy", min_length=1, max_length=48)
-    port: int = Field(ge=1024, le=65535)
+    port: int = Field(ge=PROXY_PORT_MIN, le=PROXY_PORT_MAX)
     username: str | None = Field(default=None, min_length=1, max_length=64)
     password: str | None = Field(default=None, min_length=12, max_length=128)
     ipv6: bool = True
@@ -73,7 +75,10 @@ class CreateProxy(BaseModel):
 
 
 def container_args(row, ipv6=True):
-    args = ["run", "-d", "--name", row["id"], "--restart", "unless-stopped", "--cap-add", "NET_ADMIN", "--cap-add", "SYS_MODULE", "--sysctl", "net.ipv4.conf.all.src_valid_mark=1", "--sysctl", "net.ipv6.conf.all.disable_ipv6=0", "--sysctl", "net.ipv6.conf.default.disable_ipv6=0", "--sysctl", "net.ipv6.conf.all.forwarding=1", "-p", f"{row['port']}:1080", "-v", f"{row['id']}-data:/etc/wireguard", "-e", f"SOCKS_USER={row['username']}", "-e", f"SOCKS_PASS={row['password']}", "-e", f"ENABLE_IPV6={'1' if ipv6 else '0'}", "-e", f"ENDPOINT_IP={row['endpoint']}", IMAGE]
+    args = ["run", "-d", "--name", row["id"], "--restart", "unless-stopped", "--cap-add", "NET_ADMIN", "--cap-add", "SYS_MODULE", "--sysctl", "net.ipv4.conf.all.src_valid_mark=1", "--sysctl", "net.ipv6.conf.all.disable_ipv6=0", "--sysctl", "net.ipv6.conf.default.disable_ipv6=0", "--sysctl", "net.ipv6.conf.all.forwarding=1", "-p", f"0.0.0.0:{row['port']}:1080"]
+    if ipv6:
+        args.extend(["-p", f"[::]:{row['port']}:1080"])
+    args.extend(["-v", f"{row['id']}-data:/etc/wireguard", "-e", f"SOCKS_USER={row['username']}", "-e", f"SOCKS_PASS={row['password']}", "-e", f"ENABLE_IPV6={'1' if ipv6 else '0'}", "-e", f"ENDPOINT_IP={row['endpoint']}", IMAGE])
     return args
 
 

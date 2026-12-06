@@ -1,0 +1,13 @@
+[Unit]
+Description=Firewall rules for WARP Manager panel and proxy ports
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/WarpProxyManager/.env
+ExecStart=/usr/local/sbin/warp-manager-firewall
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

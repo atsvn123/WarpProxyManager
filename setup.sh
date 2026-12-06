@@ -11,7 +11,7 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y git ca-certificates curl
+apt-get install -y git ca-certificates curl iptables
 
 if ! command -v docker >/dev/null 2>&1; then
   install -m 0755 -d /etc/apt/keyrings
@@ -34,4 +34,20 @@ else
 fi
 
 cd "$INSTALL_DIR"
+if [[ ! -f .env ]]; then
+  cp .env.example .env
+  TOKEN="$(openssl rand -hex 32)"
+  sed -i "s/^PANEL_TOKEN=.*/PANEL_TOKEN=${TOKEN}/" .env
+  echo "Generated panel token: ${TOKEN}"
+fi
+sed -i 's/^PANEL_BIND=.*/PANEL_BIND=0.0.0.0/' .env
+if ! grep -q '^PROXY_PORT_MIN=' .env; then echo 'PROXY_PORT_MIN=10000' >> .env; fi
+if ! grep -q '^PROXY_PORT_MAX=' .env; then echo 'PROXY_PORT_MAX=20000' >> .env; fi
+install -m 0755 firewall.sh /usr/local/sbin/warp-manager-firewall
+sed "s|/opt/WarpProxyManager/.env|${INSTALL_DIR}/.env|" warp-manager-firewall.service > /etc/systemd/system/warp-manager-firewall.service
+chmod 0644 /etc/systemd/system/warp-manager-firewall.service
+systemctl daemon-reload
+systemctl enable warp-manager-firewall.service
+systemctl restart warp-manager-firewall.service || systemctl start warp-manager-firewall.service
 bash ./install.sh
+systemctl restart warp-manager-firewall.service
