@@ -34,6 +34,8 @@ if grep -q '^PROXY_PORT_MIN=10000$' .env; then sed -i 's/^PROXY_PORT_MIN=.*/PROX
 if grep -q '^PROXY_PORT_MAX=20000$' .env; then sed -i 's/^PROXY_PORT_MAX=.*/PROXY_PORT_MAX=65535/' .env; fi
 if ! grep -q '^PROXY_PORT_MIN=' .env; then echo 'PROXY_PORT_MIN=1024' >> .env; fi
 if ! grep -q '^PROXY_PORT_MAX=' .env; then echo 'PROXY_PORT_MAX=65535' >> .env; fi
+if ! grep -q '^WARP_TUNNEL_PROTOCOL=' .env; then echo 'WARP_TUNNEL_PROTOCOL=masque' >> .env; fi
+if ! grep -q '^MASQUE_PROXY_MODE=' .env; then echo 'MASQUE_PROXY_MODE=socks' >> .env; fi
 sed -i '/^PANEL_TOKEN=/d' .env
 docker compose build --pull
 docker compose up -d --force-recreate

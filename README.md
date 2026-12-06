@@ -1,6 +1,6 @@
 # Cloudflare WARP Manager
 
-A lightweight Ubuntu panel for managing MicroWARP SOCKS5 instances. It provides a web UI and REST API to create, list, check, rotate the configured WireGuard endpoint, and delete instances. SQLite and each tunnel's WireGuard identity persist across restarts.
+A lightweight Ubuntu panel for managing MicroWARP SOCKS5 instances. It provides a web UI and REST API to create, list, check, and delete instances. SQLite and each tunnel's identity persist across restarts. New instances use the MASQUE tunnel with full SOCKS mode by default; WireGuard can be selected with `WARP_TUNNEL_PROTOCOL=wireguard`.
 
 ## One-command installation
 
@@ -63,8 +63,22 @@ curl -X DELETE http://127.0.0.1:8080/api/proxies/warp-ID
 
 Create body fields: `name`, required unique `port` (`1024-65535`), optional `username` and `password` (random strong credentials by default), `ipv6` (default true), and optional `endpoint` from the configured pool. Set `WARP_ENDPOINTS` in `.env` to customize that pool. OpenAPI docs are at `/docs`. Invalid input returns HTTP 422 with field-level validation details; Docker failures return an HTTP error with Docker's message.
 
-## Endpoint and address behavior
+Set `PUBLIC_HOST` in `.env` to the public IPv4 address or DNS name users should connect to. If unset, the panel detects the server's public IPv4 at startup and uses the incoming public host when available. The dashboard displays each SOCKS5 URL with its resolved host and has a copy fallback for browsers without Clipboard API access.
 
-`ENDPOINT_IP` chooses a WireGuard peer address, not a guaranteed egress IP. Rotating it can improve reachability or vary the path, but Cloudflare may still assign the same public egress IPv4/IPv6. It cannot promise distinct IP ranges. The endpoint list is deliberately configurable; only use currently reachable, valid Cloudflare WARP endpoints. The check action queries `api.ipify.org` and `api6.ipify.org` through each SOCKS instance and looks up approximate IPv4 location/ASN through `ipapi.co`.
+MASQUE is the default because it avoids the WireGuard UDP transport. `MASQUE_PROXY_MODE=socks` enables MicroWARP's full SOCKS mode (TCP and UDP); it uses more memory than WireGuard. Existing instances are recreated automatically with the configured tunnel protocol when the panel starts, preserving their named `/etc/wireguard` volumes. With MASQUE enabled, endpoint rotation is disabled because `ENDPOINT_IP` is a WireGuard setting.
+
+The proxy list supports per-instance selection and select-all, with bulk test (shows IP/region per row and copies the report), bulk copy of SOCKS5 URLs, and bulk delete. Each long-running action shows progress. Bulk generation is available in the UI and at `POST /api/proxies/bulk` with `name_prefix`, `start_port`, `count` (1-100), and optional `ipv6`/`endpoint`; it reports success or failure per port.
+
+Example bulk request:
+
+```bash
+curl -X POST http://127.0.0.1:8080/api/proxies/bulk \
+  -H 'Content-Type: application/json' \
+  -d '{"name_prefix":"edge","start_port":10800,"count":10,"ipv6":true}'
+```
+
+## Tunnel behavior
+
+With WireGuard, `ENDPOINT_IP` chooses a peer address, not a guaranteed egress IP. Rotating it cannot promise distinct IP ranges. With MASQUE, endpoint selection is handled by MicroWARP/usque. The check action queries `api.ipify.org` and `api6.ipify.org` through each SOCKS instance and returns per-family connection errors when a check fails.
 
 MicroWARP supports dual-stack tunnel egress. IPv6 client connectivity also depends on the Ubuntu host's IPv6 and Docker network configuration. SOCKS5 instances require credentials and do not enable unauthenticated proxy access.

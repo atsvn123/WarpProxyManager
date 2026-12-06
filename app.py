@@ -5,6 +5,7 @@ import os
 import secrets
 import sqlite3
 import subprocess
+import urllib.error
 import urllib.request
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
@@ -20,6 +21,10 @@ IMAGE = os.getenv("MICROWARP_IMAGE", "ghcr.io/ccbkkb/microwarp:latest")
 ENDPOINTS = [x.strip() for x in os.getenv("WARP_ENDPOINTS", "162.159.192.1:2408,162.159.193.1:2408,188.114.96.1:2408,188.114.97.1:2408").split(",") if x.strip()]
 PROXY_PORT_MIN = int(os.getenv("PROXY_PORT_MIN", "1024"))
 PROXY_PORT_MAX = int(os.getenv("PROXY_PORT_MAX", "65535"))
+PUBLIC_HOST = os.getenv("PUBLIC_HOST", "").strip()
+DETECTED_PUBLIC_HOST = ""
+TUNNEL_PROTOCOL = os.getenv("WARP_TUNNEL_PROTOCOL", "masque").strip().lower()
+MASQUE_PROXY_MODE = os.getenv("MASQUE_PROXY_MODE", "socks").strip().lower()
 
 
 @contextmanager
@@ -49,7 +54,14 @@ def docker(*args, check=True):
 
 @asynccontextmanager
 async def lifespan(_app):
+    global DETECTED_PUBLIC_HOST
     DATA.mkdir(parents=True, exist_ok=True)
+    if not PUBLIC_HOST:
+        try:
+            with urllib.request.urlopen("https://api.ipify.org", timeout=5) as response:
+                DETECTED_PUBLIC_HOST = response.read().decode().strip()
+        except Exception as exc:
+            logger.warning("Could not detect public server IP: %s", exc)
     if not Path("/var/run/docker.sock").exists():
         logger.error("Docker socket is not mounted at /var/run/docker.sock")
     try:
@@ -61,6 +73,7 @@ async def lifespan(_app):
         columns = {row[1] for row in conn.execute("PRAGMA table_info(proxies)")}
         if "ipv6" not in columns:
             conn.execute("ALTER TABLE proxies ADD COLUMN ipv6 INTEGER NOT NULL DEFAULT 1")
+    reconcile_tunnel_protocol()
     yield
 
 
@@ -90,12 +103,90 @@ class CreateProxy(BaseModel):
     endpoint: str | None = None
 
 
+class BulkCreate(BaseModel):
+    name_prefix: str = Field(default="WARP", min_length=1, max_length=40)
+    start_port: int = Field(ge=PROXY_PORT_MIN, le=PROXY_PORT_MAX)
+    count: int = Field(ge=1, le=100)
+    ipv6: bool = True
+    endpoint: str | None = None
+
+
+def public_host(request: Request) -> str:
+    if PUBLIC_HOST:
+        configured = PUBLIC_HOST.strip("[]")
+        try:
+            return f"[{configured}]" if ipaddress.ip_address(configured).version == 6 else configured
+        except ValueError:
+            return configured
+    forwarded_host = request.headers.get("x-forwarded-host", "").split(",", 1)[0].strip()
+    if forwarded_host:
+        candidate = forwarded_host.rsplit(":", 1)[0] if forwarded_host.count(":") == 1 else forwarded_host
+    else:
+        candidate = request.url.hostname or ""
+    try:
+        parsed = ipaddress.ip_address(candidate.strip("[]"))
+        if not (parsed.is_private or parsed.is_loopback or parsed.is_link_local or parsed.is_unspecified):
+            return f"[{candidate.strip('[]')}]" if parsed.version == 6 else candidate
+    except ValueError:
+        if candidate and candidate not in {"localhost", "0.0.0.0"}:
+            return candidate
+    return DETECTED_PUBLIC_HOST or candidate or "YOUR_SERVER_IP"
+
+
+def proxy_connect(row, host):
+    return f"socks5://{row['username']}:{row['password']}@{host}:{row['port']}"
+
+
+def create_one(body: CreateProxy):
+    endpoint = body.endpoint or (ENDPOINTS[0] if ENDPOINTS else "")
+    if not endpoint:
+        raise HTTPException(400, "Configure at least one WARP_ENDPOINTS value")
+    try:
+        host, endpoint_port = endpoint.rsplit(":", 1)
+        ipaddress.ip_address(host.strip("[]"))
+        if not 1 <= int(endpoint_port) <= 65535:
+            raise ValueError()
+    except ValueError as exc:
+        raise HTTPException(400, "Endpoint must be an IP address and port, for example 162.159.192.1:2408") from exc
+    row = {"id": "warp-" + secrets.token_hex(5), "name": body.name, "port": body.port, "username": body.username or secrets.token_urlsafe(8), "password": body.password or secrets.token_urlsafe(18), "endpoint": endpoint, "ipv6": int(body.ipv6)}
+    with db() as conn:
+        if conn.execute("SELECT 1 FROM proxies WHERE port=?", (body.port,)).fetchone():
+            raise HTTPException(409, f"Port {body.port} is already assigned")
+        conn.execute("INSERT INTO proxies(id,name,port,username,password,endpoint,ipv6) VALUES (:id,:name,:port,:username,:password,:endpoint,:ipv6)", row)
+    try:
+        docker(*container_args(row, body.ipv6))
+    except HTTPException:
+        with db() as conn:
+            conn.execute("DELETE FROM proxies WHERE id=?", (row["id"],))
+        raise
+    return row
+
+
 def container_args(row, ipv6=True):
-    args = ["run", "-d", "--name", row["id"], "--restart", "unless-stopped", "--cap-add", "NET_ADMIN", "--cap-add", "SYS_MODULE", "--sysctl", "net.ipv4.conf.all.src_valid_mark=1", "--sysctl", "net.ipv6.conf.all.disable_ipv6=0", "--sysctl", "net.ipv6.conf.default.disable_ipv6=0", "--sysctl", "net.ipv6.conf.all.forwarding=1", "-p", f"0.0.0.0:{row['port']}:1080"]
+    protocol = TUNNEL_PROTOCOL
+    args = ["run", "-d", "--name", row["id"], "--restart", "unless-stopped", "--label", f"warp-manager.protocol={protocol}", "--cap-add", "NET_ADMIN", "--cap-add", "SYS_MODULE", "--sysctl", "net.ipv4.conf.all.src_valid_mark=1", "--sysctl", "net.ipv6.conf.all.disable_ipv6=0", "--sysctl", "net.ipv6.conf.default.disable_ipv6=0", "--sysctl", "net.ipv6.conf.all.forwarding=1", "-p", f"0.0.0.0:{row['port']}:1080"]
     if ipv6:
         args.extend(["-p", f"[::]:{row['port']}:1080"])
-    args.extend(["-v", f"{row['id']}-data:/etc/wireguard", "-e", f"SOCKS_USER={row['username']}", "-e", f"SOCKS_PASS={row['password']}", "-e", f"ENABLE_IPV6={'1' if ipv6 else '0'}", "-e", f"ENDPOINT_IP={row['endpoint']}", IMAGE])
+    args.extend(["-v", f"{row['id']}-data:/etc/wireguard", "-e", f"SOCKS_USER={row['username']}", "-e", f"SOCKS_PASS={row['password']}", "-e", f"ENABLE_IPV6={'1' if ipv6 else '0'}", "-e", f"TUNNEL_PROTOCOL={protocol}", "-e", f"MASQUE_PROXY_MODE={MASQUE_PROXY_MODE}", "-e", f"ENDPOINT_IP={row['endpoint']}", IMAGE])
     return args
+
+
+def reconcile_tunnel_protocol():
+    if TUNNEL_PROTOCOL not in {"masque", "wireguard"}:
+        logger.error("Unsupported WARP_TUNNEL_PROTOCOL=%s; use masque or wireguard", TUNNEL_PROTOCOL)
+        return
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM proxies ORDER BY created_at").fetchall()
+    for row in rows:
+        try:
+            current = docker("inspect", "-f", '{{ index .Config.Labels "warp-manager.protocol" }}', row["id"], check=False).stdout.strip()
+            if current == TUNNEL_PROTOCOL:
+                continue
+            logger.info("Recreating %s with %s tunnel", row["id"], TUNNEL_PROTOCOL)
+            docker("rm", "-f", row["id"], check=False)
+            docker(*container_args(row, bool(row["ipv6"])))
+        except HTTPException as exc:
+            logger.error("Could not switch %s to %s: %s", row["id"], TUNNEL_PROTOCOL, exc.detail)
 
 
 @app.get("/")
@@ -105,11 +196,12 @@ def index():
 
 @app.get("/api/config")
 def config():
-    return ENDPOINTS
+    return {"endpoints": ENDPOINTS, "tunnel_protocol": TUNNEL_PROTOCOL, "masque_proxy_mode": MASQUE_PROXY_MODE}
 
 
 @app.get("/api/proxies")
-def list_proxies():
+def list_proxies(request: Request):
+    host = public_host(request)
     with db() as conn:
         rows = conn.execute("SELECT * FROM proxies ORDER BY created_at DESC").fetchall()
     result = []
@@ -118,40 +210,38 @@ def list_proxies():
             inspect = docker("inspect", "-f", "{{.State.Status}}", row["id"], check=False)
             status = inspect.stdout.strip() or "not-found"
         except HTTPException as exc:
-            result.append({**dict(row), "status": "docker-unavailable", "error": exc.detail, "connect": f"socks5://{row['username']}:{row['password']}@YOUR_SERVER_IP:{row['port']}"})
+            result.append({**dict(row), "status": "docker-unavailable", "protocol": TUNNEL_PROTOCOL, "error": exc.detail, "connect": proxy_connect(row, host)})
             continue
-        result.append({**dict(row), "status": status, "connect": f"socks5://{row['username']}:{row['password']}@YOUR_SERVER_IP:{row['port']}"})
+        result.append({**dict(row), "status": status, "protocol": TUNNEL_PROTOCOL, "connect": proxy_connect(row, host)})
     return result
 
 
 @app.post("/api/proxies", status_code=201)
-def create_proxy(body: CreateProxy):
-    endpoint = body.endpoint or (ENDPOINTS[0] if ENDPOINTS else "")
-    if not endpoint:
-        raise HTTPException(400, "Configure at least one WARP_ENDPOINTS value")
-    try:
-        host, port = endpoint.rsplit(":", 1)
-        ipaddress.ip_address(host.strip("[]"))
-        if not 1 <= int(port) <= 65535:
-            raise ValueError()
-    except ValueError as exc:
-        raise HTTPException(400, "Endpoint must be an IP address and port, for example 162.159.192.1:2408") from exc
-    row = {"id": "warp-" + secrets.token_hex(5), "name": body.name, "port": body.port, "username": body.username or secrets.token_urlsafe(8), "password": body.password or secrets.token_urlsafe(18), "endpoint": endpoint, "ipv6": int(body.ipv6)}
-    with db() as conn:
-        if conn.execute("SELECT 1 FROM proxies WHERE port=?", (body.port,)).fetchone():
-            raise HTTPException(409, "Port is already assigned")
-        conn.execute("INSERT INTO proxies(id,name,port,username,password,endpoint,ipv6) VALUES (:id,:name,:port,:username,:password,:endpoint,:ipv6)", row)
-    try:
-        docker(*container_args(row, body.ipv6))
-    except HTTPException:
-        with db() as conn:
-            conn.execute("DELETE FROM proxies WHERE id=?", (row["id"],))
-        raise
-    return {**row, "status": "running", "connect": f"socks5://{row['username']}:{row['password']}@YOUR_SERVER_IP:{row['port']}"}
+def create_proxy(body: CreateProxy, request: Request):
+    row = create_one(body)
+    return {**row, "status": "running", "protocol": TUNNEL_PROTOCOL, "connect": proxy_connect(row, public_host(request))}
+
+
+@app.post("/api/proxies/bulk", status_code=201)
+def bulk_create(body: BulkCreate, request: Request):
+    if body.start_port + body.count - 1 > PROXY_PORT_MAX:
+        raise HTTPException(422, f"Port range exceeds configured maximum {PROXY_PORT_MAX}")
+    results = []
+    host = public_host(request)
+    for index in range(body.count):
+        port = body.start_port + index
+        try:
+            row = create_one(CreateProxy(name=f"{body.name_prefix}-{index + 1}", port=port, ipv6=body.ipv6, endpoint=body.endpoint))
+            results.append({**row, "status": "running", "protocol": TUNNEL_PROTOCOL, "connect": proxy_connect(row, host)})
+        except HTTPException as exc:
+            results.append({"port": port, "name": f"{body.name_prefix}-{index + 1}", "status": "error", "error": exc.detail})
+    return {"created": sum(result["status"] == "running" for result in results), "failed": sum(result["status"] == "error" for result in results), "results": results}
 
 
 @app.post("/api/proxies/{proxy_id}/rotate")
 def rotate(proxy_id: str):
+    if TUNNEL_PROTOCOL == "masque":
+        raise HTTPException(400, "Endpoint rotation is only available with the WireGuard tunnel protocol")
     if not ENDPOINTS:
         raise HTTPException(400, "No WARP endpoints configured")
     with db() as conn:
@@ -184,7 +274,7 @@ def check_proxy(proxy_id: str):
         row = conn.execute("SELECT * FROM proxies WHERE id=?", (proxy_id,)).fetchone()
     if not row:
         raise HTTPException(404, "Proxy not found")
-    result = {"id": proxy_id, "ipv4": None, "ipv6": None, "region": None}
+    result = {"id": proxy_id, "ipv4": None, "ipv6": None, "region": None, "errors": {}}
     for version, url in ((4, "https://api.ipify.org"), (6, "https://api6.ipify.org")):
         try:
             output = subprocess.run(["curl", "-fsS", "--max-time", "12", "--socks5-hostname", f"host.docker.internal:{row['port']}", "-U", f"{row['username']}:{row['password']}", url], check=True, capture_output=True, text=True, timeout=15)
@@ -195,8 +285,17 @@ def check_proxy(proxy_id: str):
                 geo = urllib.request.urlopen(f"https://ipapi.co/{address}/json/", timeout=8)
                 location = json.loads(geo.read())
                 result["region"] = ", ".join(filter(None, [location.get("city"), location.get("country_name"), location.get("org")]))
-        except Exception:
-            pass
+        except subprocess.TimeoutExpired:
+            result["errors"][f"ipv{version}"] = "Connection timed out while testing SOCKS5 egress"
+        except subprocess.CalledProcessError as exc:
+            detail = exc.stderr.strip() or exc.stdout.strip() or "SOCKS5 request failed"
+            result["errors"][f"ipv{version}"] = detail[-400:]
+        except (ValueError, urllib.error.URLError) as exc:
+            result["errors"][f"ipv{version}"] = str(exc) or "Could not reach IP check service"
+        except Exception as exc:
+            result["errors"][f"ipv{version}"] = f"{type(exc).__name__}: {exc}"
     result["ok"] = bool(result["ipv4"] or result["ipv6"])
+    if not result["ok"]:
+        result["detail"] = "; ".join(f"IPv{version}: {message}" for version, message in result["errors"].items()) or "Neither IPv4 nor IPv6 egress succeeded"
     return result
 
