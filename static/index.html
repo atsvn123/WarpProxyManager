@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>WARP Manager</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header><div class="brand"><span class="mark">W</span><div><strong>WARP Manager</strong><small>SOCKS5 / Cloudflare WARP</small></div></div><div class="connection"><i></i><span id="connection">Chưa kết nối</span></div></header>
+  <main>
+    <section class="toolbar"><div><h1>Proxy instances</h1><p>Quản lý tunnel và kiểm tra egress</p></div><button class="primary" id="new">＋ Tạo proxy</button></section>
+    <section class="stats"><div><span>Tổng instances</span><strong id="total">—</strong></div><div><span>Đang chạy</span><strong id="running">—</strong></div><div><span>IPv6 bật</span><strong id="ipv6">—</strong></div></section>
+    <section class="list-head"><h2>Danh sách</h2><button class="icon-button" id="refresh" title="Làm mới danh sách">↻</button></section>
+    <section id="proxies" class="proxies"><div class="empty">Nhập API token để kết nối panel.</div></section>
+  </main>
+  <dialog id="token-dialog"><form method="dialog" id="token-form"><h2>Kết nối panel</h2><label>API token<input id="token" type="password" autocomplete="current-password" required></label><div class="actions"><button class="primary">Kết nối</button></div></form></dialog>
+  <dialog id="create-dialog"><form id="create-form"><div class="dialog-title"><div><h2>Tạo SOCKS5 proxy</h2><p>Thông tin đăng nhập được tạo tự động nếu để trống.</p></div><button type="button" class="icon-button close" aria-label="Đóng">×</button></div><label>Tên<input name="name" value="WARP proxy" required maxlength="48"></label><label>Cổng public<input name="port" type="number" min="1024" max="65535" placeholder="1080" required></label><label>Endpoint IP:port<select name="endpoint" id="endpoint"><option value="">Mặc định của server</option></select></label><label class="check"><input name="ipv6" type="checkbox" checked> Bật dual-stack IPv6</label><div class="actions"><button type="button" class="secondary close">Hủy</button><button class="primary">Tạo instance</button></div></form></dialog>
+  <div id="toast" role="status"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
