@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>WARP Manager</title>
-  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/style.css?v=7">
 </head>
 <body>
   <header><div class="brand"><span class="mark">W</span><div><strong>WARP Manager</strong><small>SOCKS5 / Cloudflare WARP</small></div></div><div class="connection"><i></i><span id="connection">Chưa kết nối</span></div></header>
@@ -16,6 +16,6 @@
   </main>
   <dialog id="create-dialog"><div class="dialog-title"><div><h2>Tạo SOCKS5 proxy</h2><p>Thông tin đăng nhập được tạo tự động cho mỗi proxy.</p></div><button type="button" class="icon-button close" aria-label="Đóng">×</button></div><div class="segmented"><button class="active" data-mode="single">Một proxy</button><button data-mode="bulk">Tạo hàng loạt</button></div><form id="create-form"><div class="single-fields"><label>Tên<input name="name" value="WARP proxy" required maxlength="48"></label><label>Cổng public<input name="port" type="number" min="1024" max="65535" placeholder="1080" required></label></div><div class="bulk-fields" hidden><label>Tiền tố tên<input name="name_prefix" value="WARP" maxlength="40"></label><div class="form-grid"><label>Cổng bắt đầu<input name="start_port" type="number" min="1024" max="65535" placeholder="10800"></label><label>Số lượng<input name="count" type="number" min="1" max="100" value="5"></label></div><small class="field-hint">Tạo tối đa 100 proxy mỗi lần, dùng các cổng liên tiếp.</small></div><label id="endpoint-field">WireGuard endpoint IP:port<select name="endpoint" id="endpoint"><option value="">Mặc định của server</option></select></label><label class="check"><input name="ipv6" type="checkbox" checked> Bật dual-stack IPv6</label><div class="actions"><button type="button" class="secondary close">Hủy</button><button type="submit" class="primary">Tạo proxy</button></div></form><div id="create-progress" hidden></div></dialog>
   <div id="toast" role="status"></div>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=7"></script>
 </body>
 </html>

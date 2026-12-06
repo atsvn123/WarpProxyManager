@@ -1,30 +1,451 @@
-const $=selector=>document.querySelector(selector);
-const proxiesEl=$('#proxies');
-const createDialog=$('#create-dialog');
-let proxies=[];
-let selected=new Set();
+const $ = selector => document.querySelector(selector);
+const proxiesEl = $('#proxies');
+const createDialog = $('#create-dialog');
+let proxies = [];
+let selected = new Set();
+let proxyStates = {};
+let statusTimer;
 
-function toast(message){const el=$('#toast');el.textContent=message;el.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.classList.remove('show'),3500)}
-async function copyText(value){try{await navigator.clipboard.writeText(value)}catch{const input=document.createElement('textarea');input.value=value;input.style.position='fixed';input.style.opacity='0';document.body.append(input);input.select();const copied=document.execCommand('copy');input.remove();if(!copied)throw Error('Trình duyệt không cho phép sao chép')} }
-async function api(path,options={}){let response;try{response=await fetch('/api'+path,{...options,headers:{'Content-Type':'application/json',...(options.headers||{})}})}catch(error){throw Error(`Không kết nối được tới panel: ${error.message}`)}let data;try{data=await response.json()}catch{data=null}if(!response.ok){const detail=data?.detail;const message=Array.isArray(detail)?detail.map(item=>`${(item.loc||[]).slice(1).join('.')}: ${item.msg}`).join('; '):detail;throw Error(message||`Lỗi HTTP ${response.status}`)}return data}
-function text(tag,value,className){const el=document.createElement(tag);el.textContent=value||'—';if(className)el.className=className;return el}
-function button(title,label,handler,className=''){const el=document.createElement('button');el.type='button';el.title=title;el.setAttribute('aria-label',title);el.textContent=label;if(className)el.className=className;el.onclick=handler;return el}
-function setBusy(control,busy,label){if(busy){control.dataset.original=control.innerHTML;control.disabled=true;control.innerHTML=`<span class="spinner" aria-hidden="true"></span> ${label}`}else{control.disabled=false;if(control.dataset.original){control.innerHTML=control.dataset.original;delete control.dataset.original}}}
-function updateSelectionUI(){const count=selected.size;$('#selected-count').textContent=count?`(${count} đã chọn)`:'';$('#bulk-actions').hidden=count===0;const boxes=[...document.querySelectorAll('.proxy-select')];$('#select-all').checked=boxes.length>0&&boxes.every(box=>box.checked);$('#select-all').indeterminate=boxes.some(box=>box.checked)&&!$('#select-all').checked}
-async function load(showBusy=false){const refresh=$('#refresh');if(showBusy)setBusy(refresh,true,'Đang tải');try{proxies=await api('/proxies');selected=new Set([...selected].filter(id=>proxies.some(proxy=>proxy.id===id)));$('#connection').textContent='Đã kết nối';$('.connection i').style.background='#27a66d';$('#total').textContent=proxies.length;$('#running').textContent=proxies.filter(proxy=>proxy.status==='running').length;$('#ipv6').textContent=proxies.filter(proxy=>proxy.ipv6).length;proxiesEl.replaceChildren();if(!proxies.length){proxiesEl.append(text('div','Chưa có proxy instance.','empty'));updateSelectionUI();return}for(const proxy of proxies){const item=document.createElement('article');item.className='proxy';item.dataset.id=proxy.id;const select=document.createElement('input');select.type='checkbox';select.className='proxy-select';select.checked=selected.has(proxy.id);select.setAttribute('aria-label',`Chọn ${proxy.name}`);select.onchange=()=>{select.checked?selected.add(proxy.id):selected.delete(proxy.id);updateSelectionUI()};const main=document.createElement('div');main.className='proxy-main';main.append(text('div',proxy.name,'proxy-name'),text('div',`${proxy.status==='running'?'Đang chạy':proxy.status} · cổng ${proxy.port}`,`status ${proxy.status==='running'?'':'stopped'}`));const endpoint=document.createElement('div');endpoint.className='endpoint';endpoint.append(text('div',proxy.protocol==='masque'?'Tunnel MASQUE':`Endpoint ${proxy.endpoint}`,'proxy-meta'),text('div',proxy.ipv6?'Dual-stack':'IPv4','proxy-meta'));const credentials=document.createElement('div');credentials.className='proxy-connect';credentials.append(text('code',proxy.connect,'connect-url'));const egress=document.createElement('div');egress.className='egress';egress.append(text('div','Chưa kiểm tra','proxy-egress'));const actions=document.createElement('div');actions.className='proxy-actions';const check=button('Kiểm tra proxy','◎',async event=>{const target=event.currentTarget;setBusy(target,true,'');toast(`Đang check IP cho ${proxy.name}...`);try{const result=await api(`/proxies/${proxy.id}/check`,{method:'POST'});egress.replaceChildren(text('div',`IPv4 ${result.ipv4||'—'} · IPv6 ${result.ipv6||'—'}`,'proxy-egress'),text('div',result.ok?result.region||'Region chưa rõ':result.detail||'Không kết nối được','proxy-meta'));toast(result.ok?`Check xong ${proxy.name}`:`Check lỗi ${proxy.name}: ${result.detail}`)}catch(error){toast(error.message)}finally{setBusy(target,false)}});const reset=button('Đổi IP / reset keys','⟳ Đổi IP',async event=>{if(!confirm(`Reset keys cho ${proxy.name}? Tunnel sẽ đăng ký lại với Cloudflare; IPv4 mới không được đảm bảo và có thể bị giới hạn đăng ký.`))return;const target=event.currentTarget;setBusy(target,true,'Đang đổi IP');toast(`Đang reset keys và đăng ký tunnel mới cho ${proxy.name}...`);try{await api(`/proxies/${proxy.id}/reset-keys`,{method:'POST'});toast(`Đã reset keys cho ${proxy.name}; tunnel đang kết nối lại`);await load()}catch(error){toast(`Reset keys thất bại: ${error.message}`)}finally{setBusy(target,false)}});const rotate=proxy.protocol==='wireguard'?button('Đổi WireGuard endpoint','↻',async event=>{const target=event.currentTarget;setBusy(target,true,'');toast(`Đang đổi endpoint cho ${proxy.name}...`);try{await api(`/proxies/${proxy.id}/rotate`,{method:'POST'});toast(`Đã đổi endpoint cho ${proxy.name}`);await load()}catch(error){toast(error.message)}finally{setBusy(target,false)}}):null;const copy=button('Sao chép địa chỉ SOCKS5','⧉',async event=>{const target=event.currentTarget;setBusy(target,true,'');try{await copyText(proxy.connect);toast(`Đã sao chép ${proxy.name}`)}catch(error){toast(error.message)}finally{setBusy(target,false)}});const remove=button('Xóa proxy','×',async event=>{if(!confirm(`Xóa ${proxy.name} và dữ liệu tunnel?`))return;const target=event.currentTarget;setBusy(target,true,'');toast(`Đang xóa ${proxy.name}...`);try{await api(`/proxies/${proxy.id}`,{method:'DELETE'});toast(`Đã xóa ${proxy.name}`);await load()}catch(error){toast(error.message)}finally{setBusy(target,false)}});actions.append(check,reset);if(rotate)actions.append(rotate);actions.append(copy,remove);item.append(select,main,endpoint,credentials,egress,actions);proxiesEl.append(item)}updateSelectionUI()}catch(error){$('#connection').textContent='Lỗi kết nối';$('.connection i').style.background='#ce6459';proxiesEl.replaceChildren(text('div',error.message,'empty'));toast(error.message)}finally{if(showBusy)setBusy(refresh,false)}}
+function toast(message, duration = 3500) {
+  const element = $('#toast');
+  element.textContent = message;
+  element.classList.add('show');
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => element.classList.remove('show'), duration);
+}
 
-$('#new').onclick=()=>createDialog.showModal();
-document.querySelectorAll('.close').forEach(control=>control.onclick=()=>createDialog.close());
-$('#refresh').onclick=()=>load(true);
-document.querySelectorAll('[data-mode]').forEach(control=>control.onclick=()=>{document.querySelectorAll('[data-mode]').forEach(item=>item.classList.toggle('active',item===control));const bulk=control.dataset.mode==='bulk';$('.single-fields').hidden=bulk;$('.bulk-fields').hidden=!bulk;$('#create-form [name=name]').required=!bulk;$('#create-form [name=port]').required=!bulk;$('#create-form [name=name_prefix]').required=bulk;$('#create-form [name=start_port]').required=bulk;$('#create-form [name=count]').required=bulk;$('#create-form .primary').textContent=bulk?'Tạo hàng loạt':'Tạo proxy'});
+async function copyText(value) {
+  try {
+    await navigator.clipboard.writeText(value);
+  } catch {
+    const input = document.createElement('textarea');
+    input.value = value;
+    input.style.position = 'fixed';
+    input.style.opacity = '0';
+    document.body.append(input);
+    input.select();
+    const copied = document.execCommand('copy');
+    input.remove();
+    if (!copied) throw Error('Trình duyệt không cho phép sao chép');
+  }
+}
 
-$('#create-form').onsubmit=async event=>{event.preventDefault();const form=event.currentTarget;const values=new FormData(form);const bulk=!$('.bulk-fields').hidden;const body=bulk?{name_prefix:values.get('name_prefix'),start_port:Number(values.get('start_port')),count:Number(values.get('count')),ipv6:values.has('ipv6')}:{name:values.get('name'),port:Number(values.get('port')),ipv6:values.has('ipv6')};if(values.get('endpoint'))body.endpoint=values.get('endpoint');const submit=form.querySelector('.primary');setBusy(submit,true,'Đang tạo proxy');$('#create-progress').hidden=false;$('#create-progress').textContent=bulk?`Đang tạo ${body.count} proxy...`:'Đang khởi tạo WARP tunnel...';try{if(bulk){const result=await api('/proxies/bulk',{method:'POST',body:JSON.stringify(body)});const failures=result.results.filter(item=>item.status==='error');toast(`Tạo xong: ${result.created} thành công, ${result.failed} lỗi${failures.length?` (${failures.map(item=>`${item.port}: ${item.error}`).join('; ')})`:''}`);if(result.failed&&result.created===0)throw Error(`Không tạo được proxy. ${failures.map(item=>`${item.port}: ${item.error}`).join('; ')}`)}else{try{await api('/proxies',{method:'POST',body:JSON.stringify(body)})}catch(error){if(error.message.startsWith('Không kết nối được tới panel:')){const listing=await api('/proxies');if(!listing.some(proxy=>proxy.port===body.port))throw error}else throw error}toast('Đã tạo proxy')}createDialog.close();form.reset();await load()}catch(error){if(error.message.startsWith('Không kết nối được tới panel:')){try{const listing=await api('/proxies');const createdPorts=bulk?listing.filter(proxy=>proxy.port>=body.start_port&&proxy.port<body.start_port+body.count).length:Number(listing.some(proxy=>proxy.port===body.port));if(createdPorts){createDialog.close();form.reset();await load();toast(`Request mất kết nối nhưng đã xác nhận ${createdPorts} proxy được tạo`) }else toast(error.message)}catch{toast(error.message)}}else toast(error.message);await load()}finally{setBusy(submit,false);$('#create-progress').hidden=true}};
+async function api(path, options = {}) {
+  let response;
+  try {
+    response = await fetch('/api' + path, {
+      ...options,
+      headers: { 'Content-Type': 'application/json', ...(options.headers || {}) }
+    });
+  } catch (error) {
+    throw Error(`Không kết nối được tới panel: ${error.message}`);
+  }
 
-$('#select-all').onchange=event=>{selected=event.currentTarget.checked?new Set(proxies.map(proxy=>proxy.id)):new Set();document.querySelectorAll('.proxy-select').forEach(box=>box.checked=event.currentTarget.checked);updateSelectionUI()};
-$('#bulk-copy').onclick=async event=>{const control=event.currentTarget;setBusy(control,true,'Đang copy');try{const rows=proxies.filter(proxy=>selected.has(proxy.id));await copyText(rows.map(proxy=>proxy.connect).join('\n'));toast(`Đã sao chép ${rows.length} proxy`)}catch(error){toast(error.message)}finally{setBusy(control,false)}};
-$('#bulk-reset').onclick=async event=>{const rows=proxies.filter(proxy=>selected.has(proxy.id));if(!confirm(`Reset keys và đăng ký tunnel mới cho ${rows.length} proxy? Cloudflare có thể giới hạn đăng ký; IP mới không được đảm bảo.`))return;const control=event.currentTarget;setBusy(control,true,`Đang đổi IP 0/${rows.length}`);let succeeded=0;const failures=[];try{for(let index=0;index<rows.length;index++){const proxy=rows[index];control.innerHTML=`<span class="spinner" aria-hidden="true"></span> Đang đổi IP ${index+1}/${rows.length}`;toast(`Đang reset keys ${index+1}/${rows.length}: ${proxy.name}`);try{await api(`/proxies/${proxy.id}/reset-keys`,{method:'POST'});succeeded++}catch(error){failures.push(`${proxy.name}: ${error.message}`)}}toast(`Reset keys xong ${succeeded}/${rows.length}${failures.length?`. Lỗi: ${failures.join('; ')}`:''}`);await load()}catch(error){toast(`Lỗi khi làm mới danh sách: ${error.message}`)}finally{setBusy(control,false)}};
-$('#bulk-test').onclick=async event=>{const control=event.currentTarget;const rows=proxies.filter(proxy=>selected.has(proxy.id));setBusy(control,true,`Đang test 0/${rows.length}`);try{const results=[];for(let index=0;index<rows.length;index++){const proxy=rows[index];control.innerHTML=`<span class="spinner" aria-hidden="true"></span> Đang test ${index+1}/${rows.length}`;toast(`Đang check IP ${index+1}/${rows.length}: ${proxy.name}`);try{results.push({proxy,result:await api(`/proxies/${proxy.id}/check`,{method:'POST'})})}catch(error){results.push({proxy,error:error.message})}}const summary=results.map(({proxy,result,error})=>error?`${proxy.name}: lỗi ${error}`:result.ok?`${proxy.name}: v4 ${result.ipv4||'—'}, v6 ${result.ipv6||'—'}, ${result.region||'region —'}`:`${proxy.name}: lỗi ${result.detail||'không có egress'}`).join('\n');for(const item of results){const egress=document.querySelector(`[data-id="${item.proxy.id}"] .egress`);if(egress)egress.replaceChildren(text('div',item.error?item.error:item.result.ok?`IPv4 ${item.result.ipv4||'—'} · IPv6 ${item.result.ipv6||'—'}`:item.result.detail,'proxy-egress'),text('div',item.result?.region||'','proxy-meta'))}try{await copyText(summary);toast(`Đã test ${rows.length} proxy; kết quả được copy`)}catch{toast(`Đã test ${rows.length} proxy`)} }finally{setBusy(control,false)}};
-$('#bulk-delete').onclick=async event=>{const rows=proxies.filter(proxy=>selected.has(proxy.id));if(!confirm(`Xóa ${rows.length} proxy đã chọn?`))return;const control=event.currentTarget;setBusy(control,true,`Đang xóa 0/${rows.length}`);let removed=0;const failures=[];for(let index=0;index<rows.length;index++){control.innerHTML=`<span class="spinner" aria-hidden="true"></span> Đang xóa ${index+1}/${rows.length}`;try{await api(`/proxies/${rows[index].id}`,{method:'DELETE'});removed++}catch(error){failures.push(`${rows[index].name}: ${error.message}`)}}toast(`Đã xóa ${removed}/${rows.length}${failures.length?`. Lỗi: ${failures.join('; ')}`:''}`);await load();setBusy(control,false)};
+  let data;
+  try { data = await response.json(); } catch { data = null; }
+  if (!response.ok) {
+    const detail = data?.detail;
+    const message = Array.isArray(detail)
+      ? detail.map(item => `${(item.loc || []).slice(1).join('.')}: ${item.msg}`).join('; ')
+      : detail;
+    throw Error(message || `Lỗi HTTP ${response.status}`);
+  }
+  return data;
+}
 
-async function init(){try{const config=await api('/config');for(const endpoint of config.endpoints){const option=document.createElement('option');option.value=endpoint;option.textContent=endpoint;$('#endpoint').append(option)}if(config.tunnel_protocol==='masque'){$('#endpoint-field').hidden=true;$('#new').title=`Create SOCKS5 over MASQUE (${config.masque_proxy_mode} mode)`}}catch(error){toast(error.message)}await load()}
+function text(tag, value, className) {
+  const element = document.createElement(tag);
+  element.textContent = value || '—';
+  if (className) element.className = className;
+  return element;
+}
+
+function button(title, label, handler, className = '') {
+  const element = document.createElement('button');
+  element.type = 'button';
+  element.title = title;
+  element.setAttribute('aria-label', title);
+  element.textContent = label;
+  if (className) element.className = className;
+  element.onclick = handler;
+  return element;
+}
+
+function setBusy(control, busy, label = '') {
+  if (busy) {
+    if (!control.dataset.original) control.dataset.original = control.innerHTML;
+    control.disabled = true;
+    control.innerHTML = `<span class="spinner" aria-hidden="true"></span><span>${label}</span>`;
+  } else {
+    control.disabled = false;
+    if (control.dataset.original) {
+      control.innerHTML = control.dataset.original;
+      delete control.dataset.original;
+    }
+  }
+}
+
+function setState(proxyId, state, message = '') {
+  proxyStates[proxyId] = { state, message };
+  renderState(proxyId);
+}
+
+function renderState(proxyId) {
+  const badge = document.querySelector(`[data-id="${proxyId}"] .live-state`);
+  if (!badge) return;
+  const operation = proxyStates[proxyId] || { state: 'live', message: '' };
+  const labels = {
+    live: 'LIVE', resetting: 'Đang reset', checking: 'Đang test',
+    rotating: 'Đang đổi endpoint', deleting: 'Đang xóa', error: 'Lỗi', offline: 'Offline',
+    running: 'LIVE', exited: 'Offline', dead: 'Offline', created: 'Đang khởi động',
+    restarting: 'Đang khởi động', paused: 'Tạm dừng'
+  };
+  badge.textContent = labels[operation.state] || operation.state;
+  badge.className = `live-state state-${operation.state}`;
+  badge.title = operation.message || '';
+}
+
+async function refreshStates() {
+  try {
+    const states = await api('/proxies/status');
+    proxyStates = { ...proxyStates, ...states };
+    proxies.forEach(proxy => renderState(proxy.id));
+  } catch { /* Keep the last known state while the panel is temporarily unavailable. */ }
+}
+
+function updateSelectionUI() {
+  const count = selected.size;
+  $('#selected-count').textContent = count ? `(${count} đã chọn)` : '';
+  $('#bulk-actions').hidden = count === 0;
+  const boxes = [...document.querySelectorAll('.proxy-select')];
+  const selectAll = $('#select-all');
+  selectAll.checked = boxes.length > 0 && boxes.every(box => box.checked);
+  selectAll.indeterminate = boxes.some(box => box.checked) && !selectAll.checked;
+}
+
+async function checkProxy(proxy, egress) {
+  setState(proxy.id, 'checking', 'Đang kiểm tra egress IPv4 và IPv6');
+  try {
+    const result = await api(`/proxies/${proxy.id}/check`, { method: 'POST' });
+    const detail = result.ok
+      ? result.region || 'Region chưa rõ'
+      : result.detail || 'Không có egress';
+    egress.replaceChildren(
+      text('div', `IPv4 ${result.ipv4 || '—'} · IPv6 ${result.ipv6 || '—'}`, 'proxy-egress'),
+      text('div', detail, `proxy-meta ${result.ok ? '' : 'error-text'}`)
+    );
+    setState(proxy.id, result.ok ? 'live' : 'error', detail);
+    return { proxy, result };
+  } catch (error) {
+    setState(proxy.id, 'error', error.message);
+    return { proxy, error: error.message };
+  }
+}
+
+async function resetProxy(proxy) {
+  if (!confirm(`Reset keys cho ${proxy.name}? Cloudflare có thể giới hạn đăng ký và không đảm bảo IPv4 mới.`)) return;
+  setState(proxy.id, 'resetting', 'Đang đăng ký identity mới với Cloudflare');
+  toast(`Đang reset keys: ${proxy.name}`, 60000);
+  try {
+    const result = await api(`/proxies/${proxy.id}/reset-keys`, { method: 'POST' });
+    const message = result.ipv4_changed
+      ? `IPv4 đã đổi: ${result.previous_ipv4} → ${result.ipv4}`
+      : `Identity mới hoạt động; IPv4 hiện tại: ${result.ipv4}${result.previous_ipv4 ? ' (Cloudflare cấp lại cùng IP)' : ''}`;
+    setState(proxy.id, 'live', message);
+    toast(`${proxy.name}: ${message}`, 6000);
+  } catch (error) {
+    setState(proxy.id, 'error', error.message);
+    toast(`Reset keys thất bại: ${error.message}`, 6000);
+  }
+}
+
+function renderProxy(proxy) {
+  const item = document.createElement('article');
+  item.className = 'proxy';
+  item.dataset.id = proxy.id;
+
+  const select = document.createElement('input');
+  select.type = 'checkbox';
+  select.className = 'proxy-select';
+  select.checked = selected.has(proxy.id);
+  select.setAttribute('aria-label', `Chọn ${proxy.name}`);
+  select.onchange = () => {
+    select.checked ? selected.add(proxy.id) : selected.delete(proxy.id);
+    updateSelectionUI();
+  };
+
+  const main = document.createElement('div');
+  main.className = 'proxy-main';
+  main.append(text('div', proxy.name, 'proxy-name'));
+  const state = text('span', '', 'live-state');
+  state.classList.add('state-offline');
+  main.append(state, text('div', `Cổng ${proxy.port}`, 'proxy-meta'));
+
+  const endpoint = document.createElement('div');
+  endpoint.className = 'endpoint';
+  endpoint.append(
+    text('div', proxy.protocol === 'masque' ? 'Tunnel MASQUE' : `Endpoint ${proxy.endpoint}`, 'proxy-meta'),
+    text('div', proxy.ipv6 ? 'Dual-stack' : 'IPv4', 'proxy-meta')
+  );
+
+  const connect = document.createElement('div');
+  connect.className = 'proxy-connect';
+  connect.append(text('code', proxy.connect, 'connect-url'));
+
+  const egress = document.createElement('div');
+  egress.className = 'egress';
+  egress.append(text('div', 'Chưa kiểm tra', 'proxy-egress'));
+
+  const actions = document.createElement('div');
+  actions.className = 'proxy-actions';
+  const test = button('Kiểm tra IP', '◎', async event => {
+    const control = event.currentTarget;
+    setBusy(control, true, '');
+    toast(`Đang check IP: ${proxy.name}`, 60000);
+    const { result } = await checkProxy(proxy, egress);
+    toast(result?.ok ? `Check xong: ${proxy.name}` : `Check lỗi: ${result?.detail || proxy.name}`);
+    setBusy(control, false);
+  });
+
+  const reset = button('Reset keys để yêu cầu identity WARP mới', 'Đổi IP', async event => {
+    const control = event.currentTarget;
+    setBusy(control, true, 'Đang reset');
+    await resetProxy(proxy);
+    setBusy(control, false);
+  }, 'reset-ip-button');
+
+  const rotate = proxy.protocol === 'wireguard'
+    ? button('Đổi WireGuard endpoint', '↻', async event => {
+      const control = event.currentTarget;
+      setBusy(control, true, '');
+      setState(proxy.id, 'rotating', 'Đang đổi WireGuard endpoint');
+      toast(`Đang đổi endpoint: ${proxy.name}`, 60000);
+      try {
+        await api(`/proxies/${proxy.id}/rotate`, { method: 'POST' });
+        setState(proxy.id, 'live');
+        toast(`Đã đổi endpoint: ${proxy.name}`);
+      } catch (error) {
+        setState(proxy.id, 'error', error.message);
+        toast(error.message);
+      } finally { setBusy(control, false); }
+    })
+    : null;
+
+  const copy = button('Sao chép SOCKS5 URL', '⧉', async event => {
+    const control = event.currentTarget;
+    setBusy(control, true, '');
+    try { await copyText(proxy.connect); toast(`Đã sao chép: ${proxy.name}`); }
+    catch (error) { toast(error.message); }
+    finally { setBusy(control, false); }
+  });
+
+  const remove = button('Xóa proxy', '×', async event => {
+    if (!confirm(`Xóa ${proxy.name} và dữ liệu tunnel?`)) return;
+    const control = event.currentTarget;
+    setBusy(control, true, '');
+    setState(proxy.id, 'deleting', 'Đang xóa container và tunnel volume');
+    toast(`Đang xóa: ${proxy.name}`, 60000);
+    try {
+      await api(`/proxies/${proxy.id}`, { method: 'DELETE' });
+      toast(`Đã xóa: ${proxy.name}`);
+      await load();
+    } catch (error) { setState(proxy.id, 'error', error.message); toast(error.message); }
+    finally { setBusy(control, false); }
+  });
+
+  actions.append(test, reset);
+  if (rotate) actions.append(rotate);
+  actions.append(copy, remove);
+  item.append(select, main, endpoint, connect, egress, actions);
+  renderState(proxy.id);
+  return item;
+}
+
+async function load(showBusy = false) {
+  const refresh = $('#refresh');
+  if (showBusy) setBusy(refresh, true, 'Đang tải');
+  try {
+    proxies = await api('/proxies');
+    selected = new Set([...selected].filter(id => proxies.some(proxy => proxy.id === id)));
+    $('#connection').textContent = 'Đã kết nối';
+    $('.connection i').style.background = '#27a66d';
+    $('#total').textContent = proxies.length;
+    $('#running').textContent = proxies.filter(proxy => proxy.status === 'running').length;
+    $('#ipv6').textContent = proxies.filter(proxy => proxy.ipv6).length;
+    proxiesEl.replaceChildren();
+    if (!proxies.length) proxiesEl.append(text('div', 'Chưa có proxy instance.', 'empty'));
+    else proxies.forEach(proxy => proxiesEl.append(renderProxy(proxy)));
+    updateSelectionUI();
+    await refreshStates();
+  } catch (error) {
+    $('#connection').textContent = 'Lỗi kết nối';
+    $('.connection i').style.background = '#ce6459';
+    proxiesEl.replaceChildren(text('div', error.message, 'empty'));
+    toast(error.message);
+  } finally { if (showBusy) setBusy(refresh, false); }
+}
+
+async function runConcurrent(items, concurrency, task, onProgress) {
+  let next = 0;
+  let complete = 0;
+  const results = new Array(items.length);
+  async function worker() {
+    while (true) {
+      const index = next++;
+      if (index >= items.length) return;
+      try { results[index] = await task(items[index], index); }
+      catch (error) { results[index] = { error: error.message }; }
+      complete++;
+      onProgress(complete, items.length);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
+  return results;
+}
+
+$('#new').onclick = () => createDialog.showModal();
+document.querySelectorAll('.close').forEach(control => control.onclick = () => createDialog.close());
+$('#refresh').onclick = () => load(true);
+
+document.querySelectorAll('[data-mode]').forEach(control => control.onclick = () => {
+  document.querySelectorAll('[data-mode]').forEach(item => item.classList.toggle('active', item === control));
+  const bulk = control.dataset.mode === 'bulk';
+  $('.single-fields').hidden = bulk;
+  $('.bulk-fields').hidden = !bulk;
+  $('#create-form [name=name]').required = !bulk;
+  $('#create-form [name=port]').required = !bulk;
+  $('#create-form [name=name_prefix]').required = bulk;
+  $('#create-form [name=start_port]').required = bulk;
+  $('#create-form [name=count]').required = bulk;
+  $('#create-form .primary').textContent = bulk ? 'Tạo hàng loạt' : 'Tạo proxy';
+});
+
+$('#create-form').onsubmit = async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const values = new FormData(form);
+  const bulk = !$('.bulk-fields').hidden;
+  const body = bulk
+    ? { name_prefix: values.get('name_prefix'), start_port: Number(values.get('start_port')), count: Number(values.get('count')), ipv6: values.has('ipv6') }
+    : { name: values.get('name'), port: Number(values.get('port')), ipv6: values.has('ipv6') };
+  if (values.get('endpoint')) body.endpoint = values.get('endpoint');
+  const submit = form.querySelector('.primary');
+  setBusy(submit, true, 'Đang tạo proxy');
+  $('#create-progress').hidden = false;
+  $('#create-progress').textContent = bulk ? `Đang tạo ${body.count} proxy...` : 'Đang khởi tạo WARP tunnel...';
+  try {
+    if (bulk) {
+      const result = await api('/proxies/bulk', { method: 'POST', body: JSON.stringify(body) });
+      const failures = result.results.filter(item => item.status === 'error');
+      if (result.failed && !result.created) throw Error(failures.map(item => `${item.port}: ${item.error}`).join('; '));
+      toast(`Tạo xong: ${result.created} thành công, ${result.failed} lỗi`);
+    } else {
+      await api('/proxies', { method: 'POST', body: JSON.stringify(body) });
+      toast('Đã tạo proxy');
+    }
+    createDialog.close();
+    form.reset();
+    await load();
+  } catch (error) { toast(error.message); await load(); }
+  finally { setBusy(submit, false); $('#create-progress').hidden = true; }
+};
+
+$('#select-all').onchange = event => {
+  selected = event.currentTarget.checked ? new Set(proxies.map(proxy => proxy.id)) : new Set();
+  document.querySelectorAll('.proxy-select').forEach(box => { box.checked = event.currentTarget.checked; });
+  updateSelectionUI();
+};
+
+$('#bulk-copy').onclick = async event => {
+  const control = event.currentTarget;
+  setBusy(control, true, 'Đang copy');
+  try {
+    const rows = proxies.filter(proxy => selected.has(proxy.id));
+    await copyText(rows.map(proxy => proxy.connect).join('\n'));
+    toast(`Đã sao chép ${rows.length} proxy`);
+  } catch (error) { toast(error.message); }
+  finally { setBusy(control, false); }
+};
+
+$('#bulk-test').onclick = async event => {
+  const control = event.currentTarget;
+  const rows = proxies.filter(proxy => selected.has(proxy.id));
+  setBusy(control, true, 'Đang test');
+  toast(`Đang test ${rows.length} proxy song song...`, 60000);
+  try {
+  const results = await runConcurrent(rows, 8, async proxy => {
+    const egress = document.querySelector(`[data-id="${proxy.id}"] .egress`);
+    return checkProxy(proxy, egress);
+  }, (complete, total) => {
+    control.querySelector('span:last-child').textContent = `Đang test ${complete}/${total}`;
+    toast(`Đang test song song: ${complete}/${total}`, 60000);
+  });
+  const passed = results.filter(item => item?.result?.ok).length;
+  toast(`Test xong ${passed}/${rows.length} proxy hoạt động`);
+  } finally { setBusy(control, false); }
+};
+
+$('#bulk-reset').onclick = async event => {
+  const rows = proxies.filter(proxy => selected.has(proxy.id));
+  if (!confirm(`Reset keys và đăng ký tunnel mới cho ${rows.length} proxy? Cloudflare có thể rate-limit.`)) return;
+  const control = event.currentTarget;
+  setBusy(control, true, 'Đang đổi IP');
+  let complete = 0;
+  try {
+    await runConcurrent(rows, 2, async proxy => {
+      setState(proxy.id, 'resetting', 'Đang đăng ký identity mới');
+      toast(`Đang reset ${proxy.name}...`, 60000);
+      try {
+        const result = await api(`/proxies/${proxy.id}/reset-keys`, { method: 'POST' });
+        const message = result.ipv4_changed
+          ? `IPv4 ${result.previous_ipv4} → ${result.ipv4}`
+          : `IPv4 ${result.ipv4}; Cloudflare cấp lại cùng IP`;
+        setState(proxy.id, 'live', message);
+        return { ok: true, message };
+      } catch (error) {
+        setState(proxy.id, 'error', error.message);
+        return { error: error.message };
+      }
+    }, count => {
+      complete = count;
+      control.querySelector('span:last-child').textContent = `Đang đổi IP ${complete}/${rows.length}`;
+    });
+    const changes = rows.map(proxy => `${proxy.name}: ${proxyStates[proxy.id]?.message || 'reset xong'}`).join(' | ');
+    toast(`Reset keys hoàn tất cho ${complete}/${rows.length}. ${changes}`, 8000);
+  } finally { setBusy(control, false); }
+};
+
+$('#bulk-delete').onclick = async event => {
+  const rows = proxies.filter(proxy => selected.has(proxy.id));
+  if (!confirm(`Xóa ${rows.length} proxy đã chọn?`)) return;
+  const control = event.currentTarget;
+  setBusy(control, true, 'Đang xóa');
+  let removed = 0;
+  try {
+    for (const [index, proxy] of rows.entries()) {
+      control.querySelector('span:last-child').textContent = `Đang xóa ${index + 1}/${rows.length}`;
+      setState(proxy.id, 'deleting', 'Đang xóa container và tunnel volume');
+      try { await api(`/proxies/${proxy.id}`, { method: 'DELETE' }); removed++; }
+      catch (error) { setState(proxy.id, 'error', error.message); }
+    }
+    toast(`Đã xóa ${removed}/${rows.length} proxy`);
+    await load();
+  } finally { setBusy(control, false); }
+};
+
+async function init() {
+  try {
+    const config = await api('/config');
+    for (const endpoint of config.endpoints) {
+      const option = document.createElement('option');
+      option.value = endpoint;
+      option.textContent = endpoint;
+      $('#endpoint').append(option);
+    }
+    if (config.tunnel_protocol === 'masque') $('#endpoint-field').hidden = true;
+  } catch (error) { toast(error.message); }
+  await load();
+  statusTimer = setInterval(refreshStates, 2000);
+}
+
 init();

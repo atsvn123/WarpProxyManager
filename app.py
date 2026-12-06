@@ -6,6 +6,7 @@ import secrets
 import sqlite3
 import subprocess
 import time
+from threading import Lock
 import urllib.error
 import urllib.request
 from contextlib import asynccontextmanager, contextmanager
@@ -26,6 +27,8 @@ PUBLIC_HOST = os.getenv("PUBLIC_HOST", "").strip()
 DETECTED_PUBLIC_HOST = ""
 TUNNEL_PROTOCOL = os.getenv("WARP_TUNNEL_PROTOCOL", "masque").strip().lower()
 MASQUE_PROXY_MODE = os.getenv("MASQUE_PROXY_MODE", "socks").strip().lower()
+PROXY_OPERATIONS = {}
+PROXY_OPERATIONS_LOCK = Lock()
 
 
 @contextmanager
@@ -276,15 +279,28 @@ def reset_keys(proxy_id: str):
     old_volume = proxy["volume"] or f"{proxy_id}-data"
     new_volume = f"{proxy_id}-keys-{secrets.token_hex(4)}"
     proxy["volume"] = new_volume
+    set_proxy_operation(proxy_id, "resetting", "Registering fresh WARP identity")
+    old_ipv4 = None
+    try:
+        previous = subprocess.run(["curl", "-fsS", "--max-time", "5", "--socks5-hostname", f"host.docker.internal:{proxy['port']}", "-U", f"{proxy['username']}:{proxy['password']}", "https://api.ipify.org"], check=True, capture_output=True, text=True, timeout=7)
+        old_ipv4 = str(ipaddress.ip_address(previous.stdout.strip()))
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError):
+        pass
     docker("rm", "-f", proxy_id, check=False)
     try:
         docker("volume", "create", new_volume)
         docker(*container_args(proxy, bool(proxy["ipv6"])))
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + 120
+        new_ipv4 = None
         while time.monotonic() < deadline:
             state = docker("inspect", "-f", "{{.State.Status}}", proxy_id, check=False).stdout.strip()
             if state == "running":
-                break
+                try:
+                    probe = subprocess.run(["curl", "-fsS", "--max-time", "8", "--socks5-hostname", f"host.docker.internal:{proxy['port']}", "-U", f"{proxy['username']}:{proxy['password']}", "https://api.ipify.org"], check=True, capture_output=True, text=True, timeout=10)
+                    new_ipv4 = str(ipaddress.ip_address(probe.stdout.strip()))
+                    break
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError):
+                    pass
             if state in {"exited", "dead"}:
                 logs = docker("logs", "--tail", "30", proxy_id, check=False).stderr.strip()
                 if not logs:
@@ -292,7 +308,7 @@ def reset_keys(proxy_id: str):
                 raise HTTPException(502, f"New tunnel stopped during startup: {logs[-1200:] or state}")
             time.sleep(2)
         else:
-            raise HTTPException(504, "New tunnel did not reach running state within 60 seconds")
+            raise HTTPException(504, "New tunnel did not provide working IPv4 egress within 120 seconds")
     except HTTPException as exc:
         docker("rm", "-f", proxy_id, check=False)
         try:
@@ -300,11 +316,39 @@ def reset_keys(proxy_id: str):
         except HTTPException as restore_error:
             logger.error("Failed restoring %s on old key volume: %s", proxy_id, restore_error.detail)
         docker("volume", "rm", new_volume, check=False)
+        set_proxy_operation(proxy_id, "error", str(exc.detail))
         raise HTTPException(exc.status_code, f"Could not reset keys; previous keys were retained. {exc.detail}") from exc
     with db() as conn:
         conn.execute("UPDATE proxies SET volume=? WHERE id=?", (new_volume, proxy_id))
     docker("volume", "rm", old_volume, check=False)
-    return {"id": proxy_id, "status": "restarted", "protocol": TUNNEL_PROTOCOL, "message": "New tunnel keys registered"}
+    set_proxy_operation(proxy_id, "live", "New identity registered; tunnel container is running")
+    return {"id": proxy_id, "status": "restarted", "protocol": TUNNEL_PROTOCOL, "previous_ipv4": old_ipv4, "ipv4": new_ipv4, "ipv4_changed": old_ipv4 is not None and old_ipv4 != new_ipv4, "message": "New tunnel keys registered and IPv4 egress verified"}
+
+
+def set_proxy_operation(proxy_id, state, message=""):
+    with PROXY_OPERATIONS_LOCK:
+        PROXY_OPERATIONS[proxy_id] = {"state": state, "message": message, "updated_at": time.time()}
+
+
+@app.get("/api/proxies/status")
+def proxy_status():
+    with db() as conn:
+        rows = conn.execute("SELECT id FROM proxies").fetchall()
+    result = {}
+    with PROXY_OPERATIONS_LOCK:
+        operations = dict(PROXY_OPERATIONS)
+    for row in rows:
+        proxy_id = row["id"]
+        operation = operations.get(proxy_id)
+        if operation and operation["state"] in {"resetting", "checking", "rotating", "deleting"}:
+            state = operation["state"]
+        else:
+            inspect = docker("inspect", "-f", "{{.State.Status}}", proxy_id, check=False)
+            state = "live" if inspect.stdout.strip() == "running" else inspect.stdout.strip() or "offline"
+            if operation and operation["state"] == "error":
+                state = "error"
+        result[proxy_id] = {"state": state, "message": operation["message"] if operation else ""}
+    return result
 
 
 @app.delete("/api/proxies/{proxy_id}", status_code=204)
@@ -324,6 +368,7 @@ def check_proxy(proxy_id: str):
         row = conn.execute("SELECT * FROM proxies WHERE id=?", (proxy_id,)).fetchone()
     if not row:
         raise HTTPException(404, "Proxy not found")
+    set_proxy_operation(proxy_id, "checking", "Checking IPv4 and IPv6 egress")
     result = {"id": proxy_id, "ipv4": None, "ipv6": None, "region": None, "errors": {}}
     for version, url in ((4, "https://api.ipify.org"), (6, "https://api6.ipify.org")):
         try:
@@ -347,5 +392,8 @@ def check_proxy(proxy_id: str):
     result["ok"] = bool(result["ipv4"] or result["ipv6"])
     if not result["ok"]:
         result["detail"] = "; ".join(f"IPv{version}: {message}" for version, message in result["errors"].items()) or "Neither IPv4 nor IPv6 egress succeeded"
+        set_proxy_operation(proxy_id, "error", result["detail"])
+    else:
+        set_proxy_operation(proxy_id, "live", "Egress check passed")
     return result
 
