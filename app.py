@@ -8,6 +8,7 @@ import subprocess
 import time
 from threading import Lock
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
@@ -74,7 +75,7 @@ async def lifespan(_app):
     except HTTPException as exc:
         logger.error("Docker is unavailable during startup: %s", exc.detail)
     with db() as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS proxies (id TEXT PRIMARY KEY, name TEXT NOT NULL, port INTEGER UNIQUE NOT NULL, username TEXT NOT NULL, password TEXT NOT NULL, endpoint TEXT NOT NULL, ipv6 INTEGER NOT NULL DEFAULT 1, volume TEXT, warp_license TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        conn.execute("CREATE TABLE IF NOT EXISTS proxies (id TEXT PRIMARY KEY, name TEXT NOT NULL, port INTEGER UNIQUE NOT NULL, username TEXT NOT NULL, password TEXT NOT NULL, endpoint TEXT NOT NULL, ipv6 INTEGER NOT NULL DEFAULT 1, volume TEXT, warp_license TEXT, upstream_proxy TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
         columns = {row[1] for row in conn.execute("PRAGMA table_info(proxies)")}
         if "ipv6" not in columns:
             conn.execute("ALTER TABLE proxies ADD COLUMN ipv6 INTEGER NOT NULL DEFAULT 1")
@@ -82,6 +83,8 @@ async def lifespan(_app):
             conn.execute("ALTER TABLE proxies ADD COLUMN volume TEXT")
         if "warp_license" not in columns:
             conn.execute("ALTER TABLE proxies ADD COLUMN warp_license TEXT")
+        if "upstream_proxy" not in columns:
+            conn.execute("ALTER TABLE proxies ADD COLUMN upstream_proxy TEXT")
     reconcile_tunnel_protocol()
     yield
 
@@ -111,6 +114,7 @@ class CreateProxy(BaseModel):
     ipv6: bool = True
     endpoint: str | None = None
     warp_license: str | None = Field(default=None, max_length=128)
+    upstream_proxy: str | None = Field(default=None, max_length=2048)
 
 
 class BulkCreate(BaseModel):
@@ -120,6 +124,7 @@ class BulkCreate(BaseModel):
     ipv6: bool = True
     endpoint: str | None = None
     warp_license: str | None = Field(default=None, max_length=128)
+    upstream_proxy: str | None = Field(default=None, max_length=2048)
 
 
 class EditProxy(BaseModel):
@@ -128,6 +133,34 @@ class EditProxy(BaseModel):
     ipv6: bool
     warp_license: str | None = Field(default=None, max_length=128)
     clear_warp_license: bool = False
+    upstream_proxy: str | None = Field(default=None, max_length=2048)
+    clear_upstream_proxy: bool = False
+
+
+def validate_upstream_proxy(value):
+    if not value:
+        return None
+    value = value.strip()
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        username = urllib.parse.unquote(parsed.username or "")
+        password = urllib.parse.unquote(parsed.password or "")
+        valid = (
+            parsed.scheme.lower() in {"socks5", "socks5h"}
+            and parsed.hostname
+            and parsed.port is not None
+            and 1 <= parsed.port <= 65535
+            and not parsed.path
+            and not parsed.query
+            and not parsed.fragment
+            and not any(character.isspace() for character in value)
+            and all(character.isprintable() for character in username + password)
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise HTTPException(422, "Upstream must be a SOCKS5 URL, for example socks5h://user:password@host:1080")
+    return value
 
 
 def public_host(request: Request) -> str:
@@ -157,8 +190,9 @@ def proxy_connect(row, host):
 
 
 def public_proxy(row, host):
-    result = {key: value for key, value in dict(row).items() if key != "warp_license"}
+    result = {key: value for key, value in dict(row).items() if key not in {"warp_license", "upstream_proxy"}}
     result["has_warp_license"] = bool(row["warp_license"])
+    result["has_upstream_proxy"] = bool(row["upstream_proxy"])
     result["connect"] = proxy_connect(row, host)
     return result
 
@@ -176,11 +210,14 @@ def create_one(body: CreateProxy):
             raise ValueError()
     except ValueError as exc:
         raise HTTPException(400, "Endpoint must be an IP address and port, for example 162.159.192.1:2408") from exc
-    row = {"id": "warp-" + secrets.token_hex(5), "name": body.name, "port": body.port, "username": body.username or secrets.token_urlsafe(8), "password": body.password or secrets.token_urlsafe(18), "endpoint": endpoint, "ipv6": int(body.ipv6), "volume": "warp-" + secrets.token_hex(8), "warp_license": body.warp_license.strip() if body.warp_license else None}
+    upstream_proxy = validate_upstream_proxy(body.upstream_proxy)
+    if upstream_proxy and TUNNEL_PROTOCOL != "masque":
+        raise HTTPException(400, "SOCKS5 upstream routing is supported only with the MASQUE/usque tunnel")
+    row = {"id": "warp-" + secrets.token_hex(5), "name": body.name, "port": body.port, "username": body.username or secrets.token_urlsafe(8), "password": body.password or secrets.token_urlsafe(18), "endpoint": endpoint, "ipv6": int(body.ipv6), "volume": "warp-" + secrets.token_hex(8), "warp_license": body.warp_license.strip() if body.warp_license else None, "upstream_proxy": upstream_proxy}
     with db() as conn:
         if conn.execute("SELECT 1 FROM proxies WHERE port=?", (body.port,)).fetchone():
             raise HTTPException(409, f"Port {body.port} is already assigned")
-        conn.execute("INSERT INTO proxies(id,name,port,username,password,endpoint,ipv6,volume,warp_license) VALUES (:id,:name,:port,:username,:password,:endpoint,:ipv6,:volume,:warp_license)", row)
+        conn.execute("INSERT INTO proxies(id,name,port,username,password,endpoint,ipv6,volume,warp_license,upstream_proxy) VALUES (:id,:name,:port,:username,:password,:endpoint,:ipv6,:volume,:warp_license,:upstream_proxy)", row)
     try:
         docker(*container_args(row, body.ipv6))
         if row["warp_license"]:
@@ -196,11 +233,17 @@ def create_one(body: CreateProxy):
 
 def container_args(row, ipv6=True):
     protocol = TUNNEL_PROTOCOL
+    upstream_proxy = row.get("upstream_proxy")
+    masque_http2 = "1" if upstream_proxy else MASQUE_HTTP2
     args = ["run", "-d", "--name", row["id"], "--restart", "unless-stopped", "--label", f"warp-manager.protocol={protocol}", "--cap-add", "NET_ADMIN", "--cap-add", "SYS_MODULE", "--sysctl", "net.ipv4.conf.all.src_valid_mark=1", "--sysctl", "net.ipv6.conf.all.disable_ipv6=0", "--sysctl", "net.ipv6.conf.default.disable_ipv6=0", "--sysctl", "net.ipv6.conf.all.forwarding=1", "-p", f"0.0.0.0:{row['port']}:1080"]
     if ipv6:
         args.extend(["-p", f"[::]:{row['port']}:1080"])
     volume = row["volume"] or f"{row['id']}-data"
-    args.extend(["-v", f"{volume}:/etc/wireguard", "-e", f"SOCKS_USER={row['username']}", "-e", f"SOCKS_PASS={row['password']}", "-e", f"ENABLE_IPV6={'1' if ipv6 else '0'}", "-e", f"TUNNEL_PROTOCOL={protocol}", "-e", f"MASQUE_PROXY_MODE={MASQUE_PROXY_MODE}", "-e", f"MASQUE_HTTP2={MASQUE_HTTP2}", "-e", f"USQUE_DEVICE_NAME={row['name']}", "-e", f"ENDPOINT_IP={row['endpoint']}", IMAGE])
+    args.extend(["-v", f"{volume}:/etc/wireguard", "-e", f"SOCKS_USER={row['username']}", "-e", f"SOCKS_PASS={row['password']}", "-e", f"ENABLE_IPV6={'1' if ipv6 else '0'}", "-e", f"TUNNEL_PROTOCOL={protocol}", "-e", f"MASQUE_PROXY_MODE={MASQUE_PROXY_MODE}", "-e", f"MASQUE_HTTP2={masque_http2}", "-e", f"USQUE_DEVICE_NAME={row['name']}", "-e", f"ENDPOINT_IP={row['endpoint']}"])
+    if upstream_proxy:
+        for variable in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            args.extend(["-e", f"{variable}={upstream_proxy}"])
+    args.extend([IMAGE])
     return args
 
 
@@ -398,8 +441,8 @@ def create_proxy(body: CreateProxy, request: Request):
 
 @app.put("/api/proxies/{proxy_id}")
 def edit_proxy(proxy_id: str, body: EditProxy, request: Request):
-    if body.warp_license and TUNNEL_PROTOCOL != "masque":
-        raise HTTPException(400, "WARP+ license binding is supported only with the MASQUE/usque tunnel")
+    if (body.warp_license or body.upstream_proxy) and TUNNEL_PROTOCOL != "masque":
+        raise HTTPException(400, "WARP+ license and SOCKS5 upstream routing are supported only with the MASQUE/usque tunnel")
     with db() as conn:
         existing = conn.execute("SELECT * FROM proxies WHERE id=?", (proxy_id,)).fetchone()
         if not existing:
@@ -409,6 +452,12 @@ def edit_proxy(proxy_id: str, body: EditProxy, request: Request):
             raise HTTPException(409, f"Port {body.port} is already assigned")
     old = dict(existing)
     updated = {**old, "name": body.name.strip(), "port": body.port, "ipv6": int(body.ipv6)}
+    if body.clear_upstream_proxy:
+        updated["upstream_proxy"] = None
+    elif body.upstream_proxy and body.upstream_proxy.strip():
+        updated["upstream_proxy"] = validate_upstream_proxy(body.upstream_proxy)
+    if updated["upstream_proxy"] and TUNNEL_PROTOCOL != "masque":
+        raise HTTPException(400, "SOCKS5 upstream routing is supported only with the MASQUE/usque tunnel")
     if body.clear_warp_license:
         updated["warp_license"] = None
     elif body.warp_license and body.warp_license.strip():
@@ -434,10 +483,11 @@ def edit_proxy(proxy_id: str, body: EditProxy, request: Request):
         set_proxy_operation(proxy_id, "error", f"Edit failed; previous configuration restored. {exc.detail}")
         raise HTTPException(exc.status_code, f"Update failed; previous settings were restored. {exc.detail}") from exc
     with db() as conn:
-        conn.execute("UPDATE proxies SET name=?,port=?,ipv6=?,warp_license=? WHERE id=?", (updated["name"], updated["port"], updated["ipv6"], updated["warp_license"], proxy_id))
+        conn.execute("UPDATE proxies SET name=?,port=?,ipv6=?,warp_license=?,upstream_proxy=? WHERE id=?", (updated["name"], updated["port"], updated["ipv6"], updated["warp_license"], updated["upstream_proxy"], proxy_id))
     set_proxy_operation(proxy_id, "live", "Settings updated and container restarted")
-    response = {key: value for key, value in updated.items() if key != "warp_license"}
+    response = {key: value for key, value in updated.items() if key not in {"warp_license", "upstream_proxy"}}
     response["has_warp_license"] = bool(updated["warp_license"])
+    response["has_upstream_proxy"] = bool(updated["upstream_proxy"])
     response.update({"status": "running", "protocol": TUNNEL_PROTOCOL, "connect": proxy_connect(updated, public_host(request))})
     return response
 
@@ -451,7 +501,7 @@ def bulk_create(body: BulkCreate, request: Request):
     for index in range(body.count):
         port = body.start_port + index
         try:
-            row = create_one(CreateProxy(name=f"{body.name_prefix}-{index + 1}", port=port, ipv6=body.ipv6, endpoint=body.endpoint, warp_license=body.warp_license))
+            row = create_one(CreateProxy(name=f"{body.name_prefix}-{index + 1}", port=port, ipv6=body.ipv6, endpoint=body.endpoint, warp_license=body.warp_license, upstream_proxy=body.upstream_proxy))
             results.append({**public_proxy(row, host), "status": "running", "protocol": TUNNEL_PROTOCOL, "warp_plus_bound": bool(row["warp_license"])})
         except HTTPException as exc:
             results.append({"port": port, "name": f"{body.name_prefix}-{index + 1}", "status": "error", "error": exc.detail})

@@ -200,6 +200,7 @@ function renderProxy(proxy) {
     text('div', proxy.protocol === 'masque' ? 'Tunnel MASQUE' : `Endpoint ${proxy.endpoint}`, 'proxy-meta'),
     text('div', proxy.ipv6 ? 'Dual-stack' : 'IPv4', 'proxy-meta')
   );
+  if (proxy.has_upstream_proxy) endpoint.append(text('div', 'Via SOCKS5 upstream', 'proxy-meta'));
 
   const connect = document.createElement('div');
   connect.className = 'proxy-connect';
@@ -243,6 +244,9 @@ function renderProxy(proxy) {
     form.elements.warp_license.value = '';
     form.elements.warp_license.disabled = false;
     form.elements.clear_warp_license.checked = false;
+    form.elements.upstream_proxy.value = '';
+    form.elements.upstream_proxy.disabled = false;
+    form.elements.clear_upstream_proxy.checked = false;
     form.elements.ipv6.checked = Boolean(proxy.ipv6);
     $('#edit-progress').hidden = true;
     editDialog.showModal();
@@ -338,7 +342,7 @@ async function runConcurrent(items, concurrency, task, onProgress) {
 }
 
 $('#new').onclick = () => createDialog.showModal();
-document.querySelectorAll('.close').forEach(control => control.onclick = () => createDialog.close());
+document.querySelectorAll('.close').forEach(control => control.onclick = () => control.closest('dialog').close());
 $('#refresh').onclick = () => load(true);
 
 document.querySelectorAll('[data-mode]').forEach(control => control.onclick = () => {
@@ -360,8 +364,8 @@ $('#create-form').onsubmit = async event => {
   const values = new FormData(form);
   const bulk = !$('.bulk-fields').hidden;
   const body = bulk
-    ? { name_prefix: values.get('name_prefix'), start_port: Number(values.get('start_port')), count: Number(values.get('count')), ipv6: values.has('ipv6'), warp_license: values.get('warp_license') || null }
-    : { name: values.get('name'), port: Number(values.get('port')), ipv6: values.has('ipv6'), warp_license: values.get('warp_license') || null };
+    ? { name_prefix: values.get('name_prefix'), start_port: Number(values.get('start_port')), count: Number(values.get('count')), ipv6: values.has('ipv6'), warp_license: values.get('warp_license') || null, upstream_proxy: values.get('upstream_proxy') || null }
+    : { name: values.get('name'), port: Number(values.get('port')), ipv6: values.has('ipv6'), warp_license: values.get('warp_license') || null, upstream_proxy: values.get('upstream_proxy') || null };
   if (values.get('endpoint')) body.endpoint = values.get('endpoint');
   const submit = form.querySelector('.primary');
   setBusy(submit, true, 'Đang tạo proxy');
@@ -395,7 +399,9 @@ $('#edit-form').onsubmit = async event => {
     port: Number(values.get('port')),
     ipv6: values.has('ipv6'),
     warp_license: values.get('warp_license') || null,
-    clear_warp_license: values.has('clear_warp_license')
+    clear_warp_license: values.has('clear_warp_license'),
+    upstream_proxy: values.get('upstream_proxy') || null,
+    clear_upstream_proxy: values.has('clear_upstream_proxy')
   };
   const submit = form.querySelector('[type="submit"]');
   setBusy(submit, true, 'Đang cập nhật');
@@ -420,6 +426,10 @@ $('#edit-form').onsubmit = async event => {
 
 $('#edit-form [name="clear_warp_license"]').onchange = event => {
   $('#edit-form [name="warp_license"]').disabled = event.currentTarget.checked;
+};
+
+$('#edit-form [name="clear_upstream_proxy"]').onchange = event => {
+  $('#edit-form [name="upstream_proxy"]').disabled = event.currentTarget.checked;
 };
 
 $('#select-all').onchange = event => {
