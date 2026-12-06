@@ -1,3 +1,4 @@
+import asyncio
 import ipaddress
 import json
 import logging
@@ -11,10 +12,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import asynccontextmanager, contextmanager
+from functools import wraps
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -32,6 +35,58 @@ MASQUE_PROXY_MODE = os.getenv("MASQUE_PROXY_MODE", "socks").strip().lower()
 MASQUE_HTTP2 = os.getenv("MASQUE_HTTP2", "1").strip().lower()
 PROXY_OPERATIONS = {}
 PROXY_OPERATIONS_LOCK = Lock()
+PROXY_CHANGE_LOCKS = WeakValueDictionary()
+PROXY_CHANGE_LOCKS_GUARD = Lock()
+
+
+def serialize_proxy_changes(function):
+    @wraps(function)
+    def run(proxy_id, *args, **kwargs):
+        with PROXY_CHANGE_LOCKS_GUARD:
+            lock = PROXY_CHANGE_LOCKS.setdefault(proxy_id, Lock())
+        with lock:
+            return function(proxy_id, *args, **kwargs)
+
+    return run
+
+
+def ignore_progress(_message, **_details):
+    pass
+
+
+def stream_operation(operation):
+    async def events():
+        loop = asyncio.get_running_loop()
+        queue = asyncio.Queue()
+
+        def report(message, *, level="info", completed=None, total=None):
+            event = {"type": "log", "message": message, "level": level, "completed": completed, "total": total}
+            loop.call_soon_threadsafe(queue.put_nowait, event)
+
+        def run():
+            try:
+                event = {"type": "result", "result": operation(report)}
+            except HTTPException as exc:
+                event = {"type": "error", "message": str(exc.detail)}
+            except Exception:
+                logger.exception("Proxy operation failed")
+                event = {"type": "error", "message": "Lỗi máy chủ. Xem log của panel để biết chi tiết."}
+            loop.call_soon_threadsafe(queue.put_nowait, event)
+
+        worker = asyncio.create_task(asyncio.to_thread(run))
+        while True:
+            try:
+                event = await asyncio.wait_for(queue.get(), timeout=10)
+            except TimeoutError:
+                event = {"type": "heartbeat"}
+            yield json.dumps(event, ensure_ascii=False) + "\n"
+            if event["type"] in {"result", "error"}:
+                await worker
+                return
+
+    return StreamingResponse(events(), media_type="application/x-ndjson", headers={
+        "Cache-Control": "no-store", "X-Accel-Buffering": "no",
+    })
 
 
 @contextmanager
@@ -132,15 +187,25 @@ class BulkCreate(BaseModel):
     force_masque_quic: bool = False
 
 
-class EditProxy(BaseModel):
-    name: str = Field(min_length=1, max_length=48)
-    port: int = Field(ge=PROXY_PORT_MIN, le=PROXY_PORT_MAX)
-    ipv6: bool
+class ProxyChanges(BaseModel):
+    ipv6: bool | None = None
     warp_license: str | None = Field(default=None, max_length=128)
     clear_warp_license: bool = False
     upstream_proxy: str | None = Field(default=None, max_length=2048)
     clear_upstream_proxy: bool = False
     force_masque_quic: bool | None = None
+
+
+class EditProxy(ProxyChanges):
+    name: str = Field(min_length=1, max_length=48)
+    port: int = Field(ge=PROXY_PORT_MIN, le=PROXY_PORT_MAX)
+    ipv6: bool
+
+
+class BulkEdit(ProxyChanges):
+    ids: list[str] = Field(min_length=1)
+    name_prefix: str | None = Field(default=None, max_length=40)
+    upstream_proxy: str | None = Field(default=None, max_length=100000)
 
 
 def validate_upstream_proxy(value):
@@ -215,7 +280,7 @@ def public_proxy(row, host):
     return result
 
 
-def create_one(body: CreateProxy):
+def create_one(body: CreateProxy, report=ignore_progress):
     if body.warp_license and TUNNEL_PROTOCOL != "masque":
         raise HTTPException(400, "WARP+ license binding is supported only with the MASQUE/usque tunnel")
     endpoint = body.endpoint or (ENDPOINTS[0] if ENDPOINTS else "")
@@ -251,9 +316,11 @@ def create_one(body: CreateProxy):
             raise HTTPException(409, f"Port {body.port} is already assigned")
         conn.execute("INSERT INTO proxies(id,name,port,username,password,endpoint,ipv6,volume,warp_license,upstream_proxy,force_masque_quic) VALUES (:id,:name,:port,:username,:password,:endpoint,:ipv6,:volume,:warp_license,:upstream_proxy,:force_masque_quic)", row)
     try:
-        start_proxy_containers(row, body.ipv6)
+        start_proxy_containers(row, body.ipv6, report=report)
         if row["warp_license"]:
-            apply_warp_license(row["id"], row["warp_license"])
+            apply_warp_license(row["id"], row["warp_license"], row, report=report)
+        elif report is not ignore_progress and TUNNEL_PROTOCOL == "masque":
+            wait_for_masque_identity(row["id"], report=report)
     except HTTPException:
         remove_proxy_containers(row["id"])
         docker("volume", "rm", row["volume"], check=False)
@@ -308,13 +375,14 @@ def tun2socks_args(row, ipv6=True):
     return args
 
 
-def start_proxy_containers(row, ipv6=True):
+def start_proxy_containers(row, ipv6=True, report=ignore_progress):
     tun_name = None
     if row.get("upstream_proxy"):
         tun_name = tun2socks_name(row["id"])
         docker("rm", "-f", tun_name, check=False)
     try:
         if tun_name:
+            report("Khởi động sidecar SOCKS5 và chờ giao diện TUN")
             docker(*tun2socks_args(row, ipv6))
             state = docker("inspect", "-f", "{{.State.Status}}", tun_name, check=False).stdout.strip()
             if state != "running":
@@ -327,6 +395,7 @@ def start_proxy_containers(row, ipv6=True):
                 time.sleep(0.5)
             else:
                 raise HTTPException(504, "tun2socks did not finish configuring its TUN interface")
+        report("Khởi động container WARP")
         docker(*container_args(row, ipv6))
     except HTTPException:
         docker("rm", "-f", row["id"], check=False)
@@ -340,35 +409,45 @@ def remove_proxy_containers(proxy_id):
     docker("rm", "-f", tun2socks_name(proxy_id), check=False)
 
 
-def apply_warp_license(proxy_id, license_key, proxy=None):
-    sync_warp_license(proxy_id, "set", license_key, proxy)
+def apply_warp_license(proxy_id, license_key, proxy=None, report=ignore_progress):
+    sync_warp_license(proxy_id, "set", license_key, proxy, report=report)
 
 
-def clear_warp_license(proxy_id, proxy=None):
-    sync_warp_license(proxy_id, "reset", proxy=proxy)
+def clear_warp_license(proxy_id, proxy=None, report=ignore_progress):
+    sync_warp_license(proxy_id, "reset", proxy=proxy, report=report)
 
 
-def sync_warp_license(proxy_id, action, license_key=None, proxy=None):
-    config_path = "/etc/wireguard/masque-config.json"
+MASQUE_CONFIG_PATH = "/etc/wireguard/masque-config.json"
+
+
+def wait_for_masque_identity(proxy_id, report=ignore_progress, *, updating_license=False):
+    report("Chờ usque đăng ký identity MASQUE với Cloudflare")
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
-        ready = docker("exec", proxy_id, "test", "-s", config_path, check=False)
+        ready = docker("exec", proxy_id, "test", "-s", MASQUE_CONFIG_PATH, check=False)
         if ready.returncode == 0:
-            break
+            return
         state = docker("inspect", "-f", "{{.State.Status}}", proxy_id, check=False).stdout.strip()
         if state not in {"running", "restarting"}:
             raise HTTPException(502, "MicroWARP stopped before its MASQUE identity was ready")
         time.sleep(2)
-    else:
-        raise HTTPException(504, "Timed out waiting for the MASQUE identity before updating WARP+ license")
+    detail = "Timed out waiting for the MASQUE identity"
+    if updating_license:
+        detail += " before updating WARP+ license"
+    raise HTTPException(504, detail)
 
-    command = ["exec", proxy_id, "usque", "-c", config_path, "account", action]
+
+def sync_warp_license(proxy_id, action, license_key=None, proxy=None, report=ignore_progress):
+    wait_for_masque_identity(proxy_id, report=report, updating_license=True)
+    report("Gắn WARP+ license" if action == "set" else "Gỡ WARP+ license")
+    command = ["exec", proxy_id, "usque", "-c", MASQUE_CONFIG_PATH, "account", action]
     if license_key:
         command.append(license_key)
     result = docker(*command, check=False)
     if result.returncode != 0:
         raise HTTPException(502, f"usque could not {action} the WARP+ license; verify the key and inspect the proxy container logs")
-    account = docker("exec", proxy_id, "usque", "-c", config_path, "account", "info", check=False)
+    report("Xác minh tài khoản WARP+ qua usque account info")
+    account = docker("exec", proxy_id, "usque", "-c", MASQUE_CONFIG_PATH, "account", "info", check=False)
     if account.returncode != 0:
         raise HTTPException(502, "usque accepted the license command but account status could not be verified")
     if action == "set" and license_key not in account.stdout:
@@ -376,11 +455,13 @@ def sync_warp_license(proxy_id, action, license_key=None, proxy=None):
 
     update_masque_h2_endpoint(proxy_id, premium=action == "set")
 
+    report("Khởi động lại WARP sau khi cập nhật license")
     docker("restart", proxy_id)
     state = docker("inspect", "-f", "{{.State.Status}}", proxy_id, check=False).stdout.strip()
     if state != "running":
         raise HTTPException(502, "WARP+ license was applied, but the proxy did not return to running state")
     if action == "set":
+        report("Kiểm tra IPv4 egress qua proxy")
         wait_for_proxy_ipv4(proxy_id, proxy)
 
 
@@ -550,6 +631,12 @@ def create_proxy(body: CreateProxy, request: Request):
 
 @app.put("/api/proxies/{proxy_id}")
 def edit_proxy(proxy_id: str, body: EditProxy, request: Request):
+    row = update_proxy(proxy_id, body, name=body.name, port=body.port)
+    return {**public_proxy(row, public_host(request)), "status": "running", "protocol": TUNNEL_PROTOCOL}
+
+
+@serialize_proxy_changes
+def update_proxy(proxy_id, body, *, name=None, port=None):
     if (body.warp_license or body.upstream_proxy) and TUNNEL_PROTOCOL != "masque":
         raise HTTPException(400, "WARP+ license and SOCKS5 upstream routing are supported only with the MASQUE/usque tunnel")
     if body.force_masque_quic and TUNNEL_PROTOCOL != "masque":
@@ -558,11 +645,16 @@ def edit_proxy(proxy_id: str, body: EditProxy, request: Request):
         existing = conn.execute("SELECT * FROM proxies WHERE id=?", (proxy_id,)).fetchone()
         if not existing:
             raise HTTPException(404, "Proxy not found")
-        collision = conn.execute("SELECT id FROM proxies WHERE port=? AND id<>?", (body.port, proxy_id)).fetchone()
-        if collision:
-            raise HTTPException(409, f"Port {body.port} is already assigned")
+        if port is not None and conn.execute("SELECT id FROM proxies WHERE port=? AND id<>?", (port, proxy_id)).fetchone():
+            raise HTTPException(409, f"Port {port} is already assigned")
     old = dict(existing)
-    updated = {**old, "name": body.name.strip(), "port": body.port, "ipv6": int(body.ipv6)}
+    updated = dict(old)
+    if name is not None:
+        updated["name"] = name.strip()
+    if port is not None:
+        updated["port"] = port
+    if body.ipv6 is not None:
+        updated["ipv6"] = int(body.ipv6)
     if body.force_masque_quic is not None:
         updated["force_masque_quic"] = int(body.force_masque_quic)
     if body.clear_upstream_proxy:
@@ -577,40 +669,51 @@ def edit_proxy(proxy_id: str, body: EditProxy, request: Request):
         updated["warp_license"] = body.warp_license.strip()
     if not updated["name"]:
         raise HTTPException(422, "Name cannot be blank")
+    if updated == old and not (body.warp_license or body.clear_warp_license) and isinstance(body, BulkEdit):
+        return old
+    license_changed = updated["warp_license"] != old["warp_license"] or bool((body.warp_license or "").strip())
     set_proxy_operation(proxy_id, "restarting", "Applying proxy settings and restarting container")
-    remove_proxy_containers(proxy_id)
     try:
+        remove_proxy_containers(proxy_id)
         start_proxy_containers(updated, bool(updated["ipv6"]))
-        if updated["warp_license"]:
+        if license_changed and updated["warp_license"]:
             apply_warp_license(proxy_id, updated["warp_license"], updated)
-        elif old["warp_license"]:
+        elif license_changed and old["warp_license"]:
             clear_warp_license(proxy_id, updated)
+        with db() as conn:
+            try:
+                conn.execute(
+                    "UPDATE proxies SET name=:name, port=:port, ipv6=:ipv6, warp_license=:warp_license, "
+                    "upstream_proxy=:upstream_proxy, force_masque_quic=:force_masque_quic WHERE id=:id",
+                    updated,
+                )
+            except sqlite3.IntegrityError as exc:
+                raise HTTPException(409, f"Port {updated['port']} is already assigned") from exc
     except HTTPException as exc:
         remove_proxy_containers(proxy_id)
         try:
             start_proxy_containers(old, bool(old["ipv6"]))
-            if old["warp_license"]:
+            if license_changed and old["warp_license"]:
                 apply_warp_license(proxy_id, old["warp_license"], old)
         except HTTPException as restore_error:
             logger.error("Failed restoring %s after edit: %s", proxy_id, restore_error.detail)
+            set_proxy_operation(proxy_id, "error", "Update failed and the previous container could not be restored")
+            raise HTTPException(502, f"Update failed and the previous container could not be restored. {exc.detail}") from exc
         set_proxy_operation(proxy_id, "error", f"Edit failed; previous configuration restored. {exc.detail}")
         raise HTTPException(exc.status_code, f"Update failed; previous settings were restored. {exc.detail}") from exc
-    with db() as conn:
-        conn.execute(
-            "UPDATE proxies SET name=:name, port=:port, ipv6=:ipv6, warp_license=:warp_license, "
-            "upstream_proxy=:upstream_proxy, force_masque_quic=:force_masque_quic WHERE id=:id",
-            updated,
-        )
     set_proxy_operation(proxy_id, "live", "Settings updated and container restarted")
-    return {**public_proxy(updated, public_host(request)), "status": "running", "protocol": TUNNEL_PROTOCOL}
+    return updated
 
 
 @app.post("/api/proxies/bulk", status_code=201)
 def bulk_create(body: BulkCreate, request: Request):
+    return create_many(body, public_host(request))
+
+
+def create_many(body, host=None, report=ignore_progress):
     if body.start_port + body.count - 1 > PROXY_PORT_MAX:
         raise HTTPException(422, f"Port range exceeds configured maximum {PROXY_PORT_MAX}")
     results = []
-    host = public_host(request)
     upstreams = [validate_upstream_proxy(line) for line in (body.upstream_proxy or "").splitlines() if line.strip()]
     if upstreams and TUNNEL_PROTOCOL != "masque":
         raise HTTPException(400, "SOCKS5 upstream routing is supported only with the MASQUE/usque tunnel")
@@ -618,24 +721,85 @@ def bulk_create(body: BulkCreate, request: Request):
         raise HTTPException(400, "Force QUIC requires the MASQUE/usque tunnel")
     for index in range(body.count):
         port = body.start_port + index
+        name = f"{body.name_prefix}-{index + 1}"
+        label = f"{name} · cổng {port}"
+        report(f"{label} — Bắt đầu ({index + 1}/{body.count})", completed=index, total=body.count)
         try:
             upstream_proxy = upstreams[index % len(upstreams)] if upstreams else None
             row = create_one(CreateProxy(
-                name=f"{body.name_prefix}-{index + 1}",
+                name=name,
                 port=port,
                 ipv6=body.ipv6,
                 endpoint=body.endpoint,
                 warp_license=body.warp_license,
                 upstream_proxy=upstream_proxy,
                 force_masque_quic=body.force_masque_quic,
-            ))
-            results.append({**public_proxy(row, host), "status": "running", "protocol": TUNNEL_PROTOCOL, "warp_plus_bound": bool(row["warp_license"])})
+            ), report=(lambda message: report(f"{label} — {message}")) if report is not ignore_progress else ignore_progress)
+            result = {"id": row["id"], "port": port, "name": name}
+            if host is not None:
+                result = {**public_proxy(row, host), "protocol": TUNNEL_PROTOCOL, "warp_plus_bound": bool(row["warp_license"])}
+            results.append({**result, "status": "running"})
+            report(f"{label} — Đã tạo", level="success", completed=index + 1, total=body.count)
         except HTTPException as exc:
-            results.append({"port": port, "name": f"{body.name_prefix}-{index + 1}", "status": "error", "error": exc.detail})
+            results.append({"port": port, "name": name, "status": "error", "error": exc.detail})
+            report(f"{label} — {exc.detail}", level="error", completed=index + 1, total=body.count)
     return {"created": sum(result["status"] == "running" for result in results), "failed": sum(result["status"] == "error" for result in results), "results": results}
 
 
+@app.post("/api/proxies/create/stream")
+def create_proxy_stream(body: CreateProxy):
+    def operation(report):
+        report(f"{body.name} · cổng {body.port} — Bắt đầu", completed=0, total=1)
+        row = create_one(body, report=report)
+        report(f"{row['name']} · cổng {row['port']} — Đã tạo", level="success", completed=1, total=1)
+        return {"created": 1, "failed": 0}
+
+    return stream_operation(operation)
+
+
+@app.post("/api/proxies/bulk/stream")
+def bulk_create_stream(body: BulkCreate):
+    return stream_operation(lambda report: create_many(body, report=report))
+
+
+@app.post("/api/proxies/bulk/edit")
+def bulk_edit(body: BulkEdit):
+    ids = list(dict.fromkeys(body.ids))
+    upstreams = [validate_upstream_proxy(line) for line in (body.upstream_proxy or "").splitlines() if line.strip()]
+    prefix = (body.name_prefix or "").strip()
+    if body.clear_upstream_proxy and upstreams:
+        raise HTTPException(422, "Chọn thay hoặc xóa SOCKS5 upstream cho cả nhóm")
+    if body.clear_warp_license and (body.warp_license or "").strip():
+        raise HTTPException(422, "Chọn thay hoặc xóa WARP+ license cho cả nhóm")
+    if TUNNEL_PROTOCOL != "masque" and (upstreams or body.warp_license or body.force_masque_quic):
+        raise HTTPException(400, "Cấu hình này yêu cầu tunnel MASQUE/usque")
+    if not any((prefix, upstreams, body.clear_upstream_proxy, body.warp_license, body.clear_warp_license,
+                body.ipv6 is not None, body.force_masque_quic is not None)):
+        raise HTTPException(422, "Chọn ít nhất một mục để cập nhật")
+
+    def operation(report):
+        failed_ids = []
+        with db() as conn:
+            labels = {row["id"]: f"{row['name']} · cổng {row['port']}" for row in conn.execute("SELECT id, name, port FROM proxies")}
+        for index, proxy_id in enumerate(ids):
+            label = labels.get(proxy_id, proxy_id)
+            report(f"{label} — Đang cập nhật", completed=index, total=len(ids))
+            upstream = upstreams[index % len(upstreams)] if upstreams else None
+            changes = body.model_copy(update={"upstream_proxy": upstream})
+            try:
+                row = update_proxy(proxy_id, changes, name=f"{prefix}-{index + 1}" if prefix else None)
+            except HTTPException as exc:
+                failed_ids.append(proxy_id)
+                report(f"{label} — {exc.detail}", level="error", completed=index + 1, total=len(ids))
+            else:
+                report(f"{row['name']} · cổng {row['port']} — Hoàn tất", level="success", completed=index + 1, total=len(ids))
+        return {"updated": len(ids) - len(failed_ids), "failed": len(failed_ids), "failed_ids": failed_ids}
+
+    return stream_operation(operation)
+
+
 @app.post("/api/proxies/{proxy_id}/rotate")
+@serialize_proxy_changes
 def rotate(proxy_id: str):
     if TUNNEL_PROTOCOL == "masque":
         raise HTTPException(400, "Endpoint rotation is only available with the WireGuard tunnel protocol")
@@ -655,6 +819,7 @@ def rotate(proxy_id: str):
 
 
 @app.post("/api/proxies/{proxy_id}/reset-keys")
+@serialize_proxy_changes
 def reset_keys(proxy_id: str):
     with db() as conn:
         row = conn.execute("SELECT * FROM proxies WHERE id=?", (proxy_id,)).fetchone()
@@ -715,6 +880,7 @@ def reset_keys(proxy_id: str):
 
 
 @app.post("/api/proxies/{proxy_id}/reconnect")
+@serialize_proxy_changes
 def reconnect_proxy(proxy_id: str):
     with db() as conn:
         row = conn.execute("SELECT * FROM proxies WHERE id=?", (proxy_id,)).fetchone()
@@ -765,6 +931,7 @@ def proxy_status():
 
 
 @app.delete("/api/proxies/{proxy_id}", status_code=204)
+@serialize_proxy_changes
 def delete_proxy(proxy_id: str):
     with db() as conn:
         row = conn.execute("SELECT volume FROM proxies WHERE id=?", (proxy_id,)).fetchone()

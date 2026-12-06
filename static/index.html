@@ -4,14 +4,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>WARP Manager</title>
-  <link rel="stylesheet" href="/static/style.css?v=11">
+  <link rel="stylesheet" href="/static/style.css?v=12">
 </head>
 <body>
   <header><div class="brand"><span class="mark">W</span><div><strong>WARP Manager</strong><small>SOCKS5 / Cloudflare WARP</small></div></div><div class="connection"><i></i><span id="connection">Chưa kết nối</span></div></header>
   <main>
-    <section class="toolbar"><div><h1>Proxy instances</h1><p>Quản lý tunnel và kiểm tra egress</p></div><button class="primary" id="new">＋ Tạo proxy</button></section>
+    <section class="toolbar"><div><h1>Proxy instances</h1><p>Quản lý tunnel và kiểm tra egress</p></div><div class="toolbar-actions"><button class="secondary" id="show-progress" hidden>Tiến trình</button><button class="primary" id="new">＋ Tạo proxy</button></div></section>
     <section class="stats"><div><span>Tổng instances</span><strong id="total">—</strong></div><div><span>Đang chạy</span><strong id="running">—</strong></div><div><span>IPv6 bật</span><strong id="ipv6">—</strong></div></section>
-    <section class="list-head"><div class="list-title"><label class="select-all"><input type="checkbox" id="select-all"><span>Chọn tất cả</span></label><h2>Danh sách <span id="selected-count"></span></h2></div><div class="list-controls"><div id="bulk-actions" hidden><button class="secondary" id="bulk-test">Test</button><button class="secondary" id="bulk-reconnect">Reset IP</button><button class="secondary" id="bulk-reset">Deep Reset</button><button class="secondary" id="bulk-copy">Copy</button><button class="danger" id="bulk-delete">Xóa</button></div><button class="icon-button" id="refresh" title="Làm mới danh sách">↻</button></div></section>
+    <section class="list-head"><div class="list-title"><label class="select-all"><input type="checkbox" id="select-all"><span>Chọn tất cả</span></label><h2>Danh sách <span id="selected-count"></span></h2></div><div class="list-controls"><input type="search" id="proxy-search" aria-label="Tìm proxy" placeholder="Tìm tên, cổng, upstream…"><button class="icon-button" id="refresh" title="Làm mới danh sách" aria-label="Làm mới danh sách">↻</button></div></section>
+    <div id="bulk-actions" hidden>
+      <button class="secondary" id="bulk-edit">Sửa hàng loạt</button><button class="secondary" id="bulk-test">Test</button><button class="secondary" id="bulk-reconnect">Reset IP</button><button class="secondary" id="bulk-reset">Deep Reset</button><button class="secondary" id="bulk-copy">Copy</button><button class="danger" id="bulk-delete">Xóa</button><button class="secondary" id="clear-selection">Bỏ chọn</button>
+    </div>
     <section id="proxies" class="proxies"><div class="empty">Đang tải danh sách proxy...</div></section>
   </main>
   <dialog id="create-dialog"><div class="dialog-title"><div><h2>Tạo SOCKS5 proxy</h2><p>Thông tin đăng nhập được tạo tự động cho mỗi proxy.</p></div><button type="button" class="icon-button close" aria-label="Đóng">×</button></div><div class="segmented"><button class="active" data-mode="single">Một proxy</button><button data-mode="bulk">Tạo hàng loạt</button></div><form id="create-form"><div class="single-fields"><label>Tên<input name="name" value="WARP proxy" required maxlength="48"></label><label>Cổng public<input name="port" type="number" min="1024" max="65535" placeholder="1080" required></label></div><div class="bulk-fields" hidden><label>Tiền tố tên<input name="name_prefix" value="WARP" maxlength="40"></label><div class="form-grid"><label>Cổng bắt đầu<input name="start_port" type="number" min="1024" max="65535" placeholder="10800"></label><label>Số lượng<input name="count" type="number" min="1" max="100" value="5"></label></div><small class="field-hint">Tạo tối đa 100 proxy mỗi lần, dùng các cổng liên tiếp.</small></div><label>WARP+ license<input name="warp_license" type="text" autocomplete="off" placeholder="Không bắt buộc"></label><label>SOCKS5 upstream<textarea name="upstream_proxy" rows="4" autocomplete="off" placeholder="socks5h://user:password@host:1080"></textarea></label><small class="field-hint">Một URL dùng chung cho tất cả; nhiều dòng sẽ được phân bổ luân phiên để chia đều.</small>
@@ -19,14 +22,44 @@
       <label class="check"><input name="force_masque_quic" type="checkbox" aria-describedby="create-quic-hint" disabled> Force MASQUE QUIC / HTTP/3</label>
       <small class="field-hint" id="create-quic-hint">Nếu dùng SOCKS5 upstream, chọn khi tất cả upstream hỗ trợ UDP relay.</small>
     </div>
-    <label id="endpoint-field">WireGuard endpoint IP:port<select name="endpoint" id="endpoint"><option value="">Mặc định của server</option></select></label><label class="check"><input name="ipv6" type="checkbox" checked> Bật dual-stack IPv6</label><div class="actions"><button type="button" class="secondary close">Hủy</button><button type="submit" class="primary">Tạo proxy</button></div></form><div id="create-progress" hidden></div></dialog>
+    <label id="endpoint-field">WireGuard endpoint IP:port<select name="endpoint" id="endpoint"><option value="">Mặc định của server</option></select></label><label class="check"><input name="ipv6" type="checkbox" checked> Bật dual-stack IPv6</label><div class="actions"><button type="button" class="secondary close">Hủy</button><button type="submit" class="primary">Tạo proxy</button></div></form></dialog>
   <dialog id="edit-dialog"><form id="edit-form"><div class="dialog-title"><div><h2>Sửa proxy</h2><p>Thay đổi sẽ khởi động lại proxy instance.</p></div><button type="button" class="icon-button close" aria-label="Đóng">×</button></div><input type="hidden" name="id"><label>Tên<input name="name" maxlength="48" required></label><label>Cổng public<input name="port" type="number" min="1024" max="65535" required></label><label>WARP+ license<input name="warp_license" type="text" autocomplete="off" placeholder="Để trống để giữ license hiện tại"></label><label class="check"><input name="clear_warp_license" type="checkbox"> Xóa license đã lưu</label><label>SOCKS5 upstream<input name="upstream_proxy" type="text" autocomplete="off" placeholder="Nhập URL mới hoặc để trống để giữ upstream hiện tại"></label><label class="check"><input name="clear_upstream_proxy" type="checkbox"> Xóa upstream đã lưu</label>
     <div class="masque-quic-field" hidden>
       <label class="check"><input name="force_masque_quic" type="checkbox" aria-describedby="edit-quic-hint" disabled> Force MASQUE QUIC / HTTP/3</label>
       <small class="field-hint" id="edit-quic-hint">Nếu dùng SOCKS5 upstream, chọn khi upstream hỗ trợ UDP relay.</small>
     </div>
     <label class="check"><input name="ipv6" type="checkbox"> Bật dual-stack IPv6</label><div class="actions"><button type="button" class="secondary close">Hủy</button><button type="submit" class="primary">Cập nhật &amp; restart</button></div></form><div id="edit-progress" hidden></div></dialog>
+  <dialog id="bulk-edit-dialog" aria-labelledby="bulk-edit-title">
+    <div class="dialog-title"><div><h2 id="bulk-edit-title">Sửa hàng loạt</h2><p id="bulk-edit-targets"></p></div><button type="button" class="icon-button close" aria-label="Đóng">×</button></div>
+    <form id="bulk-edit-form">
+      <label>Tiền tố tên<input name="name_prefix" maxlength="40" placeholder="Để trống để giữ tên hiện tại"></label>
+      <small class="field-hint">Ví dụ: nhập Au để đặt tên Au-1, Au-2, … theo thứ tự cổng.</small>
+      <div class="form-grid">
+        <label>IPv6<select name="ipv6"><option value="">Giữ nguyên</option><option value="true">Bật IPv6</option><option value="false">Tắt IPv6</option></select></label>
+        <label class="bulk-masque-field" hidden>Force MASQUE QUIC<select name="quic" disabled><option value="">Giữ nguyên</option><option value="true">Bật QUIC / HTTP/3</option><option value="false">Tắt bắt buộc QUIC</option></select></label>
+      </div>
+      <div class="bulk-masque-field" hidden>
+        <label>SOCKS5 upstream<select name="upstream_action" disabled><option value="keep">Giữ nguyên</option><option value="set">Thay upstream</option><option value="clear">Xóa upstream</option></select></label>
+        <label id="bulk-upstream-field" hidden>URL upstream<textarea name="upstream_proxy" rows="3" maxlength="100000" autocomplete="off" disabled></textarea><small class="field-hint">Một URL dùng chung. Nhiều URL được phân bổ luân phiên, mỗi URL một dòng.</small></label>
+        <label>WARP+ license<select name="license_action" disabled><option value="keep">Giữ nguyên</option><option value="set">Gắn license</option><option value="clear">Gỡ license</option></select></label>
+        <label id="bulk-license-field" hidden>License mới<input name="warp_license" type="text" maxlength="128" autocomplete="off" disabled></label>
+      </div>
+      <p class="field-hint">Các proxy có thay đổi sẽ lần lượt khởi động lại.</p>
+      <div class="actions"><button type="button" class="secondary close">Hủy</button><button type="submit" class="primary" disabled>Áp dụng thay đổi</button></div>
+    </form>
+  </dialog>
+  <dialog id="progress-dialog" aria-labelledby="progress-title">
+    <div class="dialog-title"><div><h2 id="progress-title">Tiến trình</h2><p id="progress-summary" role="status"></p></div><button type="button" class="icon-button close" aria-label="Đóng tiến trình">×</button></div>
+    <progress id="operation-progress" aria-label="Số proxy đã xử lý"></progress>
+    <div id="operation-log" class="operation-log" role="log" aria-label="Nhật ký tiến trình" tabindex="0"></div>
+    <div class="actions progress-actions">
+      <label class="check"><input type="checkbox" id="follow-progress" checked> Tự cuộn</label>
+      <button type="button" class="secondary" id="copy-progress">Sao chép log</button>
+      <button type="button" class="secondary" id="select-failed" hidden>Chọn proxy lỗi</button>
+      <button type="button" class="secondary close" id="hide-progress">Thu gọn</button>
+    </div>
+  </dialog>
   <div id="toast" role="status"></div>
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/app.js?v=16"></script>
 </body>
 </html>

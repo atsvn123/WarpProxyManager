@@ -2,10 +2,16 @@ const $ = selector => document.querySelector(selector);
 const proxiesEl = $('#proxies');
 const createDialog = $('#create-dialog');
 const editDialog = $('#edit-dialog');
+const bulkEditDialog = $('#bulk-edit-dialog');
+const progressDialog = $('#progress-dialog');
 let proxies = [];
 let selected = new Set();
 let proxyStates = {};
+const proxyChecks = new Map();
 let statusTimer;
+let bulkEditIds = [];
+let failedEditIds = [];
+let operationRunning = false;
 
 function toast(message, duration = 3500) {
   const element = $('#toast');
@@ -120,21 +126,49 @@ function updateSelectionUI() {
   $('#bulk-actions').hidden = count === 0;
   const boxes = [...document.querySelectorAll('.proxy-select')];
   const selectAll = $('#select-all');
+  selectAll.disabled = boxes.length === 0;
   selectAll.checked = boxes.length > 0 && boxes.every(box => box.checked);
   selectAll.indeterminate = boxes.some(box => box.checked) && !selectAll.checked;
 }
 
-async function checkProxy(proxy, egress) {
+function visibleProxies() {
+  const query = $('#proxy-search').value.trim().toLowerCase();
+  return proxies.filter(proxy => [proxy.name, proxy.port, proxy.upstream_proxy_display]
+    .some(value => String(value ?? '').toLowerCase().includes(query)));
+}
+
+function renderList() {
+  const rows = visibleProxies();
+  proxiesEl.replaceChildren();
+  if (!rows.length) {
+    proxiesEl.append(text('div', proxies.length ? 'Không tìm thấy proxy phù hợp.' : 'Chưa có proxy instance.', 'empty'));
+  }
+  rows.forEach(proxy => {
+    proxiesEl.append(renderProxy(proxy));
+    renderState(proxy.id);
+  });
+  updateSelectionUI();
+}
+
+function renderEgress(egress, result) {
+  if (!result) return;
+  const detail = result.ok ? result.region || 'Region chưa rõ' : result.detail || 'Không có egress';
+  egress.replaceChildren(
+    text('div', `IPv4 ${result.ipv4 || '—'} · IPv6 ${result.ipv6 || '—'}`, 'proxy-egress'),
+    text('div', detail, `proxy-meta ${result.ok ? '' : 'error-text'}`)
+  );
+}
+
+async function checkProxy(proxy) {
   setState(proxy.id, 'checking', 'Đang kiểm tra egress IPv4 và IPv6');
   try {
     const result = await api(`/proxies/${proxy.id}/check`, { method: 'POST' });
     const detail = result.ok
       ? result.region || 'Region chưa rõ'
       : result.detail || 'Không có egress';
-    egress.replaceChildren(
-      text('div', `IPv4 ${result.ipv4 || '—'} · IPv6 ${result.ipv6 || '—'}`, 'proxy-egress'),
-      text('div', detail, `proxy-meta ${result.ok ? '' : 'error-text'}`)
-    );
+    proxyChecks.set(proxy.id, result);
+    const egress = document.querySelector(`[data-id="${proxy.id}"] .egress`);
+    if (egress) renderEgress(egress, result);
     setState(proxy.id, result.ok ? 'live' : 'error', detail);
     return { proxy, result };
   } catch (error) {
@@ -197,7 +231,9 @@ function renderProxy(proxy) {
   const endpoint = document.createElement('div');
   endpoint.className = 'endpoint';
   endpoint.append(
-    text('div', proxy.protocol === 'masque' ? 'Tunnel MASQUE' : `Endpoint ${proxy.endpoint}`, 'proxy-meta'),
+    text('div', proxy.protocol === 'masque'
+      ? (proxy.force_masque_quic ? 'MASQUE · QUIC bắt buộc' : 'Tunnel MASQUE')
+      : `Endpoint ${proxy.endpoint}`, 'proxy-meta'),
     text('div', proxy.ipv6 ? 'Dual-stack' : 'IPv4', 'proxy-meta')
   );
   if (proxy.has_upstream_proxy) endpoint.append(text('div', `SOCKS5 upstream ${proxy.upstream_proxy_display}`, 'proxy-meta'));
@@ -209,6 +245,7 @@ function renderProxy(proxy) {
   const egress = document.createElement('div');
   egress.className = 'egress';
   egress.append(text('div', 'Chưa kiểm tra', 'proxy-egress'));
+  renderEgress(egress, proxyChecks.get(proxy.id));
 
   const actions = document.createElement('div');
   actions.className = 'proxy-actions';
@@ -216,8 +253,8 @@ function renderProxy(proxy) {
     const control = event.currentTarget;
     setBusy(control, true, '');
     toast(`Đang check IP: ${proxy.name}`, 60000);
-    const { result } = await checkProxy(proxy, egress);
-    toast(result?.ok ? `Check xong: ${proxy.name}` : `Check lỗi: ${result?.detail || proxy.name}`);
+    const { result, error } = await checkProxy(proxy);
+    toast(result?.ok ? `Check xong: ${proxy.name}` : `Check lỗi: ${error || result?.detail || proxy.name}`);
     setBusy(control, false);
   });
 
@@ -296,7 +333,6 @@ function renderProxy(proxy) {
   if (rotate) actions.append(rotate);
   actions.append(copy, remove);
   item.append(select, main, endpoint, connect, egress, actions);
-  renderState(proxy.id);
   return item;
 }
 
@@ -305,16 +341,17 @@ async function load(showBusy = false) {
   if (showBusy) setBusy(refresh, true, 'Đang tải');
   try {
     proxies = await api('/proxies');
-    selected = new Set([...selected].filter(id => proxies.some(proxy => proxy.id === id)));
+    const ids = new Set(proxies.map(proxy => proxy.id));
+    selected = new Set([...selected].filter(id => ids.has(id)));
+    for (const id of proxyChecks.keys()) {
+      if (!ids.has(id)) proxyChecks.delete(id);
+    }
     $('#connection').textContent = 'Đã kết nối';
     $('.connection i').style.background = '#27a66d';
     $('#total').textContent = proxies.length;
     $('#running').textContent = proxies.filter(proxy => proxy.status === 'running').length;
     $('#ipv6').textContent = proxies.filter(proxy => proxy.ipv6).length;
-    proxiesEl.replaceChildren();
-    if (!proxies.length) proxiesEl.append(text('div', 'Chưa có proxy instance.', 'empty'));
-    else proxies.forEach(proxy => proxiesEl.append(renderProxy(proxy)));
-    updateSelectionUI();
+    renderList();
     await refreshStates();
   } catch (error) {
     $('#connection').textContent = 'Lỗi kết nối';
@@ -345,6 +382,113 @@ async function runConcurrent(items, concurrency, task, onProgress) {
 $('#new').onclick = () => createDialog.showModal();
 document.querySelectorAll('.close').forEach(control => control.onclick = () => control.closest('dialog').close());
 $('#refresh').onclick = () => load(true);
+$('#proxy-search').oninput = renderList;
+
+async function streamOperation(path, body, onEvent) {
+  const response = await fetch(`/api${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    const detail = data?.detail;
+    throw Error(Array.isArray(detail) ? detail.map(item => item.msg).join(', ') : detail || `Lỗi HTTP ${response.status}`);
+  }
+
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let pending = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      pending += value;
+      const lines = pending.split('\n');
+      pending = lines.pop();
+      for (const line of lines) {
+        if (!line) continue;
+        const event = JSON.parse(line);
+        if (event.type === 'log') onEvent(event);
+        if (event.type === 'error') throw Error(event.message);
+        if (event.type === 'result') return event.result;
+      }
+    }
+    throw Error('Mất kết nối với luồng tiến trình. Làm mới danh sách để kiểm tra kết quả.');
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+function appendProgress(message, level = 'info') {
+  const log = $('#operation-log');
+  const time = new Date().toLocaleTimeString('vi-VN');
+  log.append(text('div', `[${time}] ${message}`, `log-${level}`));
+  if ($('#follow-progress').checked) log.scrollTop = log.scrollHeight;
+}
+
+async function runOperation(title, path, body, total, summarize) {
+  operationRunning = true;
+  failedEditIds = [];
+  $('#new').disabled = true;
+  $('#bulk-edit').disabled = true;
+  $('#show-progress').hidden = false;
+  $('#select-failed').hidden = true;
+  $('#hide-progress').textContent = 'Thu gọn';
+  $('#progress-title').textContent = title;
+  $('#progress-summary').textContent = `Đã xử lý 0/${total} proxy`;
+  $('#operation-log').replaceChildren();
+  const progress = $('#operation-progress');
+  progress.max = total;
+  progress.value = 0;
+  if (!progressDialog.open) progressDialog.showModal();
+  appendProgress('Đang gửi yêu cầu đến máy chủ…');
+  try {
+    const result = await streamOperation(path, body, event => {
+      appendProgress(event.message, event.level);
+      if (event.completed !== null) {
+        progress.max = event.total;
+        progress.value = event.completed;
+        $('#progress-summary').textContent = `Đã xử lý ${event.completed}/${event.total} proxy`;
+      }
+    });
+    failedEditIds = result.failed_ids || [];
+    $('#select-failed').hidden = failedEditIds.length === 0;
+    $('#progress-summary').textContent = summarize(result);
+    return result;
+  } catch (error) {
+    appendProgress(error.message, 'error');
+    $('#progress-summary').textContent = 'Yêu cầu gặp lỗi';
+  } finally {
+    $('#hide-progress').textContent = 'Đóng';
+    if (!progressDialog.open) toast($('#progress-summary').textContent);
+    await load();
+    operationRunning = false;
+    $('#new').disabled = false;
+    $('#bulk-edit').disabled = false;
+  }
+}
+
+$('#show-progress').onclick = () => progressDialog.showModal();
+$('#follow-progress').onchange = event => {
+  const log = $('#operation-log');
+  if (event.currentTarget.checked) log.scrollTop = log.scrollHeight;
+};
+$('#copy-progress').onclick = async () => {
+  try {
+    await copyText([...$('#operation-log').children].map(line => line.textContent).join('\n'));
+    $('#copy-progress').textContent = 'Đã sao chép';
+    setTimeout(() => { $('#copy-progress').textContent = 'Sao chép log'; }, 1800);
+  } catch (error) {
+    $('#progress-summary').textContent = error.message;
+  }
+};
+$('#select-failed').onclick = () => {
+  selected = new Set(failedEditIds.filter(id => proxies.some(proxy => proxy.id === id)));
+  $('#proxy-search').value = '';
+  renderList();
+  progressDialog.close();
+};
 
 document.querySelectorAll('[data-mode]').forEach(control => control.onclick = () => {
   document.querySelectorAll('[data-mode]').forEach(item => item.classList.toggle('active', item === control));
@@ -372,26 +516,12 @@ $('#create-form').onsubmit = async event => {
   body.upstream_proxy = values.get('upstream_proxy')?.trim() || null;
   body.force_masque_quic = values.has('force_masque_quic');
   if (values.get('endpoint')) body.endpoint = values.get('endpoint');
-  const submit = form.querySelector('.primary');
-  setBusy(submit, true, 'Đang tạo proxy');
-  $('#create-progress').hidden = false;
-  $('#create-progress').textContent = bulk ? `Đang tạo ${body.count} proxy...` : 'Đang khởi tạo WARP tunnel...';
-  try {
-    if (bulk) {
-      const result = await api('/proxies/bulk', { method: 'POST', body: JSON.stringify(body) });
-      const failures = result.results.filter(item => item.status === 'error');
-      if (result.failed && !result.created) throw Error(failures.map(item => `${item.port}: ${item.error}`).join('; '));
-      const licenseMessage = body.warp_license && result.created ? ' · WARP+ đã bind cho proxy tạo thành công' : '';
-      toast(`Tạo xong: ${result.created} thành công, ${result.failed} lỗi${licenseMessage}`, 6000);
-    } else {
-      const result = await api('/proxies', { method: 'POST', body: JSON.stringify(body) });
-      toast(result.warp_plus_bound ? 'Đã tạo proxy và bind WARP+ thành công' : 'Đã tạo proxy');
-    }
-    createDialog.close();
-    form.reset();
-    await load();
-  } catch (error) { toast(error.message); await load(); }
-  finally { setBusy(submit, false); $('#create-progress').hidden = true; }
+  if (operationRunning) return;
+  createDialog.close();
+  const result = await runOperation(bulk ? 'Tạo proxy hàng loạt' : 'Tạo proxy',
+    bulk ? '/proxies/bulk/stream' : '/proxies/create/stream', body, bulk ? body.count : 1,
+    result => `Đã tạo ${result.created} proxy · ${result.failed} lỗi`);
+  if (result && !result.failed) form.reset();
 };
 
 $('#edit-form').onsubmit = async event => {
@@ -439,9 +569,65 @@ $('#edit-form [name="clear_upstream_proxy"]').onchange = event => {
 };
 
 $('#select-all').onchange = event => {
-  selected = event.currentTarget.checked ? new Set(proxies.map(proxy => proxy.id)) : new Set();
-  document.querySelectorAll('.proxy-select').forEach(box => { box.checked = event.currentTarget.checked; });
+  const checked = event.currentTarget.checked;
+  document.querySelectorAll('.proxy-select').forEach(box => {
+    box.checked = checked;
+    const id = box.closest('.proxy').dataset.id;
+    if (checked) selected.add(id);
+    else selected.delete(id);
+  });
   updateSelectionUI();
+};
+
+$('#clear-selection').onclick = () => {
+  selected.clear();
+  document.querySelectorAll('.proxy-select').forEach(box => { box.checked = false; });
+  updateSelectionUI();
+};
+
+const bulkEditForm = $('#bulk-edit-form');
+function updateBulkEditFields() {
+  const fields = bulkEditForm.elements;
+  const replaceUpstream = !fields.upstream_action.disabled && fields.upstream_action.value === 'set';
+  const replaceLicense = !fields.license_action.disabled && fields.license_action.value === 'set';
+  $('#bulk-upstream-field').hidden = fields.upstream_proxy.disabled = !replaceUpstream;
+  $('#bulk-license-field').hidden = fields.warp_license.disabled = !replaceLicense;
+  fields.upstream_proxy.required = replaceUpstream;
+  fields.warp_license.required = replaceLicense;
+  const hasChanges = fields.name_prefix.value.trim() || fields.ipv6.value || fields.quic.value
+    || fields.upstream_action.value !== 'keep' || fields.license_action.value !== 'keep';
+  bulkEditForm.querySelector('[type="submit"]').disabled = !hasChanges
+    || (replaceUpstream && !fields.upstream_proxy.value.trim())
+    || (replaceLicense && !fields.warp_license.value.trim());
+}
+
+$('#bulk-edit').onclick = () => {
+  const rows = proxies.filter(proxy => selected.has(proxy.id)).sort((left, right) => left.port - right.port);
+  if (!rows.length || operationRunning) return;
+  bulkEditIds = rows.map(proxy => proxy.id);
+  const preview = rows.slice(0, 3).map(proxy => proxy.name).join(', ');
+  $('#bulk-edit-targets').textContent = `${rows.length} proxy đã chọn · ${preview}${rows.length > 3 ? ', …' : ''}`;
+  bulkEditForm.reset();
+  updateBulkEditFields();
+  bulkEditDialog.showModal();
+};
+bulkEditForm.oninput = updateBulkEditFields;
+bulkEditForm.onchange = updateBulkEditFields;
+
+bulkEditForm.onsubmit = async event => {
+  event.preventDefault();
+  if (operationRunning) return;
+  const values = new FormData(bulkEditForm);
+  const body = { ids: bulkEditIds, name_prefix: values.get('name_prefix').trim() || null };
+  if (values.get('ipv6')) body.ipv6 = values.get('ipv6') === 'true';
+  if (values.get('quic')) body.force_masque_quic = values.get('quic') === 'true';
+  if (values.get('upstream_action') === 'clear') body.clear_upstream_proxy = true;
+  if (values.get('upstream_action') === 'set') body.upstream_proxy = values.get('upstream_proxy').trim();
+  if (values.get('license_action') === 'clear') body.clear_warp_license = true;
+  if (values.get('license_action') === 'set') body.warp_license = values.get('warp_license').trim();
+  bulkEditDialog.close();
+  await runOperation('Sửa proxy hàng loạt', '/proxies/bulk/edit', body, body.ids.length,
+    result => `Hoàn tất ${result.updated} proxy · ${result.failed} lỗi`);
 };
 
 $('#bulk-copy').onclick = async event => {
@@ -461,10 +647,7 @@ $('#bulk-test').onclick = async event => {
   setBusy(control, true, 'Đang test');
   toast(`Đang test ${rows.length} proxy song song...`, 60000);
   try {
-  const results = await runConcurrent(rows, 8, async proxy => {
-    const egress = document.querySelector(`[data-id="${proxy.id}"] .egress`);
-    return checkProxy(proxy, egress);
-  }, (complete, total) => {
+  const results = await runConcurrent(rows, 8, checkProxy, (complete, total) => {
     control.querySelector('span:last-child').textContent = `Đang test ${complete}/${total}`;
     toast(`Đang test song song: ${complete}/${total}`, 60000);
   });
@@ -558,6 +741,12 @@ async function init() {
     for (const input of document.querySelectorAll('[name="force_masque_quic"]')) {
       input.disabled = config.tunnel_protocol !== 'masque';
       input.closest('.masque-quic-field').hidden = input.disabled;
+    }
+    if (config.tunnel_protocol === 'masque') {
+      for (const field of document.querySelectorAll('.bulk-masque-field')) {
+        field.hidden = false;
+        field.querySelectorAll('select').forEach(select => { select.disabled = false; });
+      }
     }
   } catch (error) { toast(error.message); }
   await load();
