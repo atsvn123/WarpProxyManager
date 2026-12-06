@@ -42,8 +42,9 @@ if grep -q '^PROXY_PORT_MIN=10000$' .env; then sed -i 's/^PROXY_PORT_MIN=.*/PROX
 if grep -q '^PROXY_PORT_MAX=20000$' .env; then sed -i 's/^PROXY_PORT_MAX=.*/PROXY_PORT_MAX=65535/' .env; fi
 if ! grep -q '^PROXY_PORT_MIN=' .env; then echo 'PROXY_PORT_MIN=1024' >> .env; fi
 if ! grep -q '^PROXY_PORT_MAX=' .env; then echo 'PROXY_PORT_MAX=65535' >> .env; fi
-if ! grep -q '^WARP_TUNNEL_PROTOCOL=' .env; then echo 'WARP_TUNNEL_PROTOCOL=masque' >> .env; fi
-if ! grep -q '^MASQUE_PROXY_MODE=' .env; then echo 'MASQUE_PROXY_MODE=socks' >> .env; fi
+if grep -q '^WARP_TUNNEL_PROTOCOL=' .env; then sed -i 's/^WARP_TUNNEL_PROTOCOL=.*/WARP_TUNNEL_PROTOCOL=masque/' .env; else echo 'WARP_TUNNEL_PROTOCOL=masque' >> .env; fi
+if grep -q '^MASQUE_PROXY_MODE=' .env; then sed -i 's/^MASQUE_PROXY_MODE=.*/MASQUE_PROXY_MODE=socks/' .env; else echo 'MASQUE_PROXY_MODE=socks' >> .env; fi
+if grep -q '^MASQUE_HTTP2=' .env; then sed -i 's/^MASQUE_HTTP2=.*/MASQUE_HTTP2=1/' .env; else echo 'MASQUE_HTTP2=1' >> .env; fi
 sed -i '/^PANEL_TOKEN=/d' .env
 install -m 0755 firewall.sh /usr/local/sbin/warp-manager-firewall
 sed "s|/opt/WarpProxyManager/.env|${INSTALL_DIR}/.env|" warp-manager-firewall.service > /etc/systemd/system/warp-manager-firewall.service

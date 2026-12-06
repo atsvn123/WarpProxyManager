@@ -27,6 +27,7 @@ PUBLIC_HOST = os.getenv("PUBLIC_HOST", "").strip()
 DETECTED_PUBLIC_HOST = ""
 TUNNEL_PROTOCOL = os.getenv("WARP_TUNNEL_PROTOCOL", "masque").strip().lower()
 MASQUE_PROXY_MODE = os.getenv("MASQUE_PROXY_MODE", "socks").strip().lower()
+MASQUE_HTTP2 = os.getenv("MASQUE_HTTP2", "1").strip().lower()
 PROXY_OPERATIONS = {}
 PROXY_OPERATIONS_LOCK = Lock()
 
@@ -174,7 +175,7 @@ def container_args(row, ipv6=True):
     if ipv6:
         args.extend(["-p", f"[::]:{row['port']}:1080"])
     volume = row["volume"] or f"{row['id']}-data"
-    args.extend(["-v", f"{volume}:/etc/wireguard", "-e", f"SOCKS_USER={row['username']}", "-e", f"SOCKS_PASS={row['password']}", "-e", f"ENABLE_IPV6={'1' if ipv6 else '0'}", "-e", f"TUNNEL_PROTOCOL={protocol}", "-e", f"MASQUE_PROXY_MODE={MASQUE_PROXY_MODE}", "-e", f"ENDPOINT_IP={row['endpoint']}", IMAGE])
+    args.extend(["-v", f"{volume}:/etc/wireguard", "-e", f"SOCKS_USER={row['username']}", "-e", f"SOCKS_PASS={row['password']}", "-e", f"ENABLE_IPV6={'1' if ipv6 else '0'}", "-e", f"TUNNEL_PROTOCOL={protocol}", "-e", f"MASQUE_PROXY_MODE={MASQUE_PROXY_MODE}", "-e", f"MASQUE_HTTP2={MASQUE_HTTP2}", "-e", f"USQUE_DEVICE_NAME={row['name']}", "-e", f"ENDPOINT_IP={row['endpoint']}", IMAGE])
     return args
 
 
@@ -208,7 +209,7 @@ def index():
 
 @app.get("/api/config")
 def config():
-    return {"endpoints": ENDPOINTS, "tunnel_protocol": TUNNEL_PROTOCOL, "masque_proxy_mode": MASQUE_PROXY_MODE}
+    return {"endpoints": ENDPOINTS, "tunnel_protocol": TUNNEL_PROTOCOL, "masque_proxy_mode": MASQUE_PROXY_MODE, "masque_http2": MASQUE_HTTP2}
 
 
 @app.get("/api/proxies")
