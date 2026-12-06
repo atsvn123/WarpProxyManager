@@ -28,10 +28,13 @@ fi
 cd "$INSTALL_DIR"
 if [[ ! -f .env ]]; then
   cp .env.example .env
-  TOKEN="$(openssl rand -hex 32)"
-  sed -i "s/^PANEL_TOKEN=.*/PANEL_TOKEN=${TOKEN}/" .env
-  echo "Generated panel token: ${TOKEN}"
 fi
+sed -i 's/^PANEL_BIND=.*/PANEL_BIND=0.0.0.0/' .env
+if grep -q '^PROXY_PORT_MIN=10000$' .env; then sed -i 's/^PROXY_PORT_MIN=.*/PROXY_PORT_MIN=1024/' .env; fi
+if grep -q '^PROXY_PORT_MAX=20000$' .env; then sed -i 's/^PROXY_PORT_MAX=.*/PROXY_PORT_MAX=65535/' .env; fi
+if ! grep -q '^PROXY_PORT_MIN=' .env; then echo 'PROXY_PORT_MIN=1024' >> .env; fi
+if ! grep -q '^PROXY_PORT_MAX=' .env; then echo 'PROXY_PORT_MAX=65535' >> .env; fi
+sed -i '/^PANEL_TOKEN=/d' .env
 docker compose up -d --build
 echo
 echo "WARP Manager is running at http://<server-ip>:8080"

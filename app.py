@@ -1,5 +1,6 @@
 import ipaddress
 import json
+import logging
 import os
 import secrets
 import sqlite3
@@ -8,8 +9,8 @@ import urllib.request
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -17,9 +18,8 @@ DATA = Path(os.getenv("DATA_DIR", "/data"))
 DB = DATA / "proxies.sqlite3"
 IMAGE = os.getenv("MICROWARP_IMAGE", "ghcr.io/ccbkkb/microwarp:latest")
 ENDPOINTS = [x.strip() for x in os.getenv("WARP_ENDPOINTS", "162.159.192.1:2408,162.159.193.1:2408,188.114.96.1:2408,188.114.97.1:2408").split(",") if x.strip()]
-TOKEN = os.environ["PANEL_TOKEN"]
-PROXY_PORT_MIN = int(os.getenv("PROXY_PORT_MIN", "10000"))
-PROXY_PORT_MAX = int(os.getenv("PROXY_PORT_MAX", "20000"))
+PROXY_PORT_MIN = int(os.getenv("PROXY_PORT_MIN", "1024"))
+PROXY_PORT_MAX = int(os.getenv("PROXY_PORT_MAX", "65535"))
 
 
 @contextmanager
@@ -39,8 +39,10 @@ def db():
 def docker(*args, check=True):
     try:
         return subprocess.run(["docker", *args], check=check, capture_output=True, text=True, timeout=90)
+    except FileNotFoundError as exc:
+        raise HTTPException(503, "Docker CLI is unavailable in the panel container") from exc
     except subprocess.CalledProcessError as exc:
-        raise HTTPException(502, exc.stderr.strip() or "Docker command failed") from exc
+        raise HTTPException(502, exc.stderr.strip() or exc.stdout.strip() or "Docker command failed") from exc
     except subprocess.TimeoutExpired as exc:
         raise HTTPException(504, "Docker operation timed out") from exc
 
@@ -58,11 +60,19 @@ async def lifespan(_app):
 
 app = FastAPI(title="Cloudflare WARP Manager", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory="static"), name="static")
+logger = logging.getLogger("warp-manager")
 
 
-def authorize(authorization):
-    if authorization != f"Bearer {TOKEN}":
-        raise HTTPException(401, "Invalid panel token")
+@app.exception_handler(sqlite3.Error)
+async def sqlite_error_handler(_request: Request, exc: sqlite3.Error):
+    logger.exception("Database request failed", exc_info=exc)
+    return JSONResponse(status_code=503, content={"detail": f"Database error: {exc}"})
+
+
+@app.exception_handler(Exception)
+async def unexpected_error_handler(_request: Request, exc: Exception):
+    logger.exception("Unhandled request error", exc_info=exc)
+    return JSONResponse(status_code=500, content={"detail": "Unexpected server error; inspect the panel logs"})
 
 
 class CreateProxy(BaseModel):
@@ -93,20 +103,23 @@ def config():
 
 
 @app.get("/api/proxies")
-def list_proxies(authorization: str | None = Header(default=None)):
-    authorize(authorization)
+def list_proxies():
     with db() as conn:
         rows = conn.execute("SELECT * FROM proxies ORDER BY created_at DESC").fetchall()
     result = []
     for row in rows:
-        inspect = docker("inspect", "-f", "{{.State.Status}}", row["id"], check=False)
-        result.append({**dict(row), "status": inspect.stdout.strip() or "not-found", "connect": f"socks5://{row['username']}:{row['password']}@YOUR_SERVER_IP:{row['port']}"})
+        try:
+            inspect = docker("inspect", "-f", "{{.State.Status}}", row["id"], check=False)
+            status = inspect.stdout.strip() or "not-found"
+        except HTTPException as exc:
+            result.append({**dict(row), "status": "docker-unavailable", "error": exc.detail, "connect": f"socks5://{row['username']}:{row['password']}@YOUR_SERVER_IP:{row['port']}"})
+            continue
+        result.append({**dict(row), "status": status, "connect": f"socks5://{row['username']}:{row['password']}@YOUR_SERVER_IP:{row['port']}"})
     return result
 
 
 @app.post("/api/proxies", status_code=201)
-def create_proxy(body: CreateProxy, authorization: str | None = Header(default=None)):
-    authorize(authorization)
+def create_proxy(body: CreateProxy):
     endpoint = body.endpoint or (ENDPOINTS[0] if ENDPOINTS else "")
     if not endpoint:
         raise HTTPException(400, "Configure at least one WARP_ENDPOINTS value")
@@ -132,8 +145,7 @@ def create_proxy(body: CreateProxy, authorization: str | None = Header(default=N
 
 
 @app.post("/api/proxies/{proxy_id}/rotate")
-def rotate(proxy_id: str, authorization: str | None = Header(default=None)):
-    authorize(authorization)
+def rotate(proxy_id: str):
     if not ENDPOINTS:
         raise HTTPException(400, "No WARP endpoints configured")
     with db() as conn:
@@ -150,8 +162,7 @@ def rotate(proxy_id: str, authorization: str | None = Header(default=None)):
 
 
 @app.delete("/api/proxies/{proxy_id}", status_code=204)
-def delete_proxy(proxy_id: str, authorization: str | None = Header(default=None)):
-    authorize(authorization)
+def delete_proxy(proxy_id: str):
     with db() as conn:
         exists = conn.execute("SELECT 1 FROM proxies WHERE id=?", (proxy_id,)).fetchone()
         if not exists:
@@ -162,8 +173,7 @@ def delete_proxy(proxy_id: str, authorization: str | None = Header(default=None)
 
 
 @app.post("/api/proxies/{proxy_id}/check")
-def check_proxy(proxy_id: str, authorization: str | None = Header(default=None)):
-    authorize(authorization)
+def check_proxy(proxy_id: str):
     with db() as conn:
         row = conn.execute("SELECT * FROM proxies WHERE id=?", (proxy_id,)).fetchone()
     if not row:

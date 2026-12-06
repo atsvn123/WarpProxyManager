@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-MIN="${PROXY_PORT_MIN:-10000}"
-MAX="${PROXY_PORT_MAX:-20000}"
+MIN="${PROXY_PORT_MIN:-1024}"
+MAX="${PROXY_PORT_MAX:-65535}"
 PANEL_PORT=8080
 
 allow_rules() {
