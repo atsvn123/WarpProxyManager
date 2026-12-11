@@ -28,7 +28,7 @@
       <label class="check"><input name="force_masque_quic" type="checkbox" aria-describedby="edit-quic-hint" disabled> Force MASQUE QUIC / HTTP/3</label>
       <small class="field-hint" id="edit-quic-hint">Nếu dùng SOCKS5 upstream, chọn khi upstream hỗ trợ UDP relay.</small>
     </div>
-    <label class="check"><input name="ipv6" type="checkbox"> Bật dual-stack IPv6</label><div class="actions"><button type="button" class="secondary close">Hủy</button><button type="submit" class="primary">Cập nhật &amp; restart</button></div></form><div id="edit-progress" hidden></div></dialog>
+    <label class="check"><input name="ipv6" type="checkbox"> Bật dual-stack IPv6</label><div class="actions"><button type="button" class="secondary close">Hủy</button><button type="submit" class="primary">Cập nhật &amp; restart</button></div></form></dialog>
   <dialog id="bulk-edit-dialog" aria-labelledby="bulk-edit-title">
     <div class="dialog-title"><div><h2 id="bulk-edit-title">Sửa hàng loạt</h2><p id="bulk-edit-targets"></p></div><button type="button" class="icon-button close" aria-label="Đóng">×</button></div>
     <form id="bulk-edit-form">
@@ -44,7 +44,7 @@
         <label>WARP+ license<select name="license_action" disabled><option value="keep">Giữ nguyên</option><option value="set">Gắn license</option><option value="clear">Gỡ license</option></select></label>
         <label id="bulk-license-field" hidden>License mới<input name="warp_license" type="text" maxlength="128" autocomplete="off" disabled></label>
       </div>
-      <p class="field-hint">Các proxy có thay đổi sẽ lần lượt khởi động lại.</p>
+      <p class="field-hint">Các proxy có thay đổi sẽ khởi động lại song song.</p>
       <div class="actions"><button type="button" class="secondary close">Hủy</button><button type="submit" class="primary" disabled>Áp dụng thay đổi</button></div>
     </form>
   </dialog>
@@ -60,6 +60,6 @@
     </div>
   </dialog>
   <div id="toast" role="status"></div>
-  <script src="/static/app.js?v=16"></script>
+  <script src="/static/app.js?v=17"></script>
 </body>
 </html>

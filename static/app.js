@@ -10,7 +10,7 @@ let proxyStates = {};
 const proxyChecks = new Map();
 let statusTimer;
 let bulkEditIds = [];
-let failedEditIds = [];
+let failedProxyIds = [];
 let operationRunning = false;
 
 function toast(message, duration = 3500) {
@@ -286,7 +286,6 @@ function renderProxy(proxy) {
     form.elements.clear_upstream_proxy.checked = false;
     form.elements.force_masque_quic.checked = Boolean(proxy.force_masque_quic);
     form.elements.ipv6.checked = Boolean(proxy.ipv6);
-    $('#edit-progress').hidden = true;
     editDialog.showModal();
   });
 
@@ -428,10 +427,11 @@ function appendProgress(message, level = 'info') {
 }
 
 async function runOperation(title, path, body, total, summarize) {
+  if (operationRunning) return;
   operationRunning = true;
-  failedEditIds = [];
-  $('#new').disabled = true;
-  $('#bulk-edit').disabled = true;
+  failedProxyIds = [];
+  const operationButtons = ['#new', '#bulk-edit', '#bulk-reconnect', '#bulk-reset'].map($);
+  operationButtons.forEach(control => { control.disabled = true; });
   $('#show-progress').hidden = false;
   $('#select-failed').hidden = true;
   $('#hide-progress').textContent = 'Thu gọn';
@@ -452,8 +452,8 @@ async function runOperation(title, path, body, total, summarize) {
         $('#progress-summary').textContent = `Đã xử lý ${event.completed}/${event.total} proxy`;
       }
     });
-    failedEditIds = result.failed_ids || [];
-    $('#select-failed').hidden = failedEditIds.length === 0;
+    failedProxyIds = result.failed_ids || [];
+    $('#select-failed').hidden = failedProxyIds.length === 0;
     $('#progress-summary').textContent = summarize(result);
     return result;
   } catch (error) {
@@ -464,8 +464,7 @@ async function runOperation(title, path, body, total, summarize) {
     if (!progressDialog.open) toast($('#progress-summary').textContent);
     await load();
     operationRunning = false;
-    $('#new').disabled = false;
-    $('#bulk-edit').disabled = false;
+    operationButtons.forEach(control => { control.disabled = false; });
   }
 }
 
@@ -484,7 +483,7 @@ $('#copy-progress').onclick = async () => {
   }
 };
 $('#select-failed').onclick = () => {
-  selected = new Set(failedEditIds.filter(id => proxies.some(proxy => proxy.id === id)));
+  selected = new Set(failedProxyIds.filter(id => proxies.some(proxy => proxy.id === id)));
   $('#proxy-search').value = '';
   renderList();
   progressDialog.close();
@@ -526,6 +525,7 @@ $('#create-form').onsubmit = async event => {
 
 $('#edit-form').onsubmit = async event => {
   event.preventDefault();
+  if (operationRunning) return;
   const form = event.currentTarget;
   const values = new FormData(form);
   const proxyId = values.get('id');
@@ -539,25 +539,9 @@ $('#edit-form').onsubmit = async event => {
     clear_upstream_proxy: values.has('clear_upstream_proxy')
   };
   if (!form.elements.force_masque_quic.disabled) body.force_masque_quic = values.has('force_masque_quic');
-  const submit = form.querySelector('[type="submit"]');
-  setBusy(submit, true, 'Đang cập nhật');
-  $('#edit-progress').hidden = false;
-  $('#edit-progress').textContent = 'Đang cập nhật cấu hình và khởi động lại container...';
-  setState(proxyId, 'restarting', 'Updating settings and restarting container');
-  toast('Đang cập nhật và restart proxy...', 60000);
-  try {
-    await api(`/proxies/${proxyId}`, { method: 'PUT', body: JSON.stringify(body) });
-    editDialog.close();
-    toast('Đã cập nhật và restart proxy');
-    await load();
-  } catch (error) {
-    setState(proxyId, 'error', error.message);
-    toast(`Cập nhật thất bại: ${error.message}`, 6000);
-    await load();
-  } finally {
-    setBusy(submit, false);
-    $('#edit-progress').hidden = true;
-  }
+  const result = await runOperation('Sửa proxy', `/proxies/${proxyId}/edit/stream`, body, 1,
+    () => 'Đã cập nhật và khởi động lại proxy');
+  if (result) editDialog.close();
 };
 
 $('#edit-form [name="clear_warp_license"]').onchange = event => {
@@ -656,58 +640,20 @@ $('#bulk-test').onclick = async event => {
   } finally { setBusy(control, false); }
 };
 
-$('#bulk-reset').onclick = async event => {
+$('#bulk-reset').onclick = async () => {
   const rows = proxies.filter(proxy => selected.has(proxy.id));
+  if (!rows.length || operationRunning) return;
   if (!confirm(`Deep Reset ${rows.length} proxy? Đăng ký identity mới có thể bị giới hạn bởi license.`)) return;
-  const control = event.currentTarget;
-  setBusy(control, true, 'Deep Reset');
-  let complete = 0;
-  try {
-    await runConcurrent(rows, 2, async proxy => {
-      setState(proxy.id, 'resetting', 'Đang đăng ký identity mới');
-      toast(`Đang Deep Reset: ${proxy.name}`, 60000);
-      try {
-        const result = await api(`/proxies/${proxy.id}/reset-keys`, { method: 'POST' });
-        const message = result.ipv4_changed
-          ? `IPv4 ${result.previous_ipv4} → ${result.ipv4}`
-          : `IPv4 ${result.ipv4}; Cloudflare cấp lại cùng IP`;
-        setState(proxy.id, 'live', message);
-        return { ok: true, message };
-      } catch (error) {
-        setState(proxy.id, 'error', error.message);
-        return { error: error.message };
-      }
-    }, count => {
-      complete = count;
-      control.querySelector('span:last-child').textContent = `Deep Reset ${complete}/${rows.length}`;
-    });
-    const changes = rows.map(proxy => `${proxy.name}: ${proxyStates[proxy.id]?.message || 'reset xong'}`).join(' | ');
-    toast(`Deep Reset hoàn tất cho ${complete}/${rows.length}. ${changes}`, 8000);
-  } finally { setBusy(control, false); }
+  await runOperation('Deep Reset hàng loạt', '/proxies/bulk/reset-keys', { ids: rows.map(proxy => proxy.id) }, rows.length,
+    result => `Deep Reset thành công ${result.succeeded} proxy · ${result.failed} lỗi`);
 };
 
-$('#bulk-reconnect').onclick = async event => {
+$('#bulk-reconnect').onclick = async () => {
   const rows = proxies.filter(proxy => selected.has(proxy.id));
+  if (!rows.length || operationRunning) return;
   if (!confirm(`Reset IP cho ${rows.length} proxy bằng disconnect/connect? Keys và license sẽ được giữ nguyên.`)) return;
-  const control = event.currentTarget;
-  setBusy(control, true, 'Đang kết nối');
-  try {
-    await runConcurrent(rows, 8, async proxy => {
-      setState(proxy.id, 'reconnecting', 'Đang reconnect; giữ nguyên identity');
-      try {
-        await api(`/proxies/${proxy.id}/reconnect`, { method: 'POST' });
-        setState(proxy.id, 'live', 'Reconnected; identity và license được giữ nguyên');
-        return { ok: true };
-      } catch (error) {
-        setState(proxy.id, 'error', error.message);
-        return { error: error.message };
-      }
-    }, (complete, total) => {
-      control.querySelector('span:last-child').textContent = `Đang reconnect ${complete}/${total}`;
-      toast(`Đang Reset IP: ${complete}/${total}`, 60000);
-    });
-    toast(`Đã Reset IP cho ${rows.length} proxy`);
-  } finally { setBusy(control, false); }
+  await runOperation('Reset IP hàng loạt', '/proxies/bulk/reconnect', { ids: rows.map(proxy => proxy.id) }, rows.length,
+    result => `Reset IP thành công ${result.succeeded} proxy · ${result.failed} lỗi`);
 };
 
 $('#bulk-delete').onclick = async event => {

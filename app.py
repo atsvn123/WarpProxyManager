@@ -11,6 +11,7 @@ from threading import Lock
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import asynccontextmanager, contextmanager
 from functools import wraps
 from pathlib import Path
@@ -37,14 +38,24 @@ PROXY_OPERATIONS = {}
 PROXY_OPERATIONS_LOCK = Lock()
 PROXY_CHANGE_LOCKS = WeakValueDictionary()
 PROXY_CHANGE_LOCKS_GUARD = Lock()
+PROXY_BATCH_WORKERS = ThreadPoolExecutor(
+    max_workers=int(os.getenv("PROXY_BATCH_CONCURRENCY", "16")),
+    thread_name_prefix="proxy-batch",
+)
+
+
+@contextmanager
+def proxy_change_lock(proxy_id):
+    with PROXY_CHANGE_LOCKS_GUARD:
+        lock = PROXY_CHANGE_LOCKS.setdefault(proxy_id, Lock())
+    with lock:
+        yield
 
 
 def serialize_proxy_changes(function):
     @wraps(function)
     def run(proxy_id, *args, **kwargs):
-        with PROXY_CHANGE_LOCKS_GUARD:
-            lock = PROXY_CHANGE_LOCKS.setdefault(proxy_id, Lock())
-        with lock:
+        with proxy_change_lock(proxy_id):
             return function(proxy_id, *args, **kwargs)
 
     return run
@@ -54,14 +65,53 @@ def ignore_progress(_message, **_details):
     pass
 
 
+def run_proxy_batch(targets, task, report, *, success_message="Hoàn tất"):
+    def run(index, target):
+        label = f"{target['name']} · cổng {target['port']}" if "port" in target else target["id"]
+        report(f"{label} — Bắt đầu")
+
+        def report_stage(message):
+            report(f"{label} — {message}")
+
+        try:
+            result = task(index, target, report_stage if report is not ignore_progress else ignore_progress)
+        except HTTPException as exc:
+            result = {"status": "error", "error": exc.detail}
+        except Exception:
+            logger.exception("Batch operation failed for %s", label)
+            result = {"status": "error", "error": "Lỗi máy chủ. Xem log của panel để biết chi tiết."}
+        return label, {**target, **result}
+
+    total = len(targets)
+    report(f"Đã nhận {total} proxy", completed=0, total=total)
+    pending = {PROXY_BATCH_WORKERS.submit(run, index, target): index for index, target in enumerate(targets)}
+    results = [None] * total
+    for completed, future in enumerate(as_completed(pending), start=1):
+        label, result = future.result()
+        results[pending[future]] = result
+        if result["status"] == "error":
+            report(f"{label} — {result['error']}", level="error", completed=completed, total=total)
+        else:
+            message = result.get("message", success_message)
+            report(f"{label} — {message}", level="success", completed=completed, total=total)
+    return results
+
+
 def stream_operation(operation):
     async def events():
         loop = asyncio.get_running_loop()
         queue = asyncio.Queue()
 
+        def publish(event):
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, event)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
+
         def report(message, *, level="info", completed=None, total=None):
             event = {"type": "log", "message": message, "level": level, "completed": completed, "total": total}
-            loop.call_soon_threadsafe(queue.put_nowait, event)
+            publish(event)
 
         def run():
             try:
@@ -71,7 +121,7 @@ def stream_operation(operation):
             except Exception:
                 logger.exception("Proxy operation failed")
                 event = {"type": "error", "message": "Lỗi máy chủ. Xem log của panel để biết chi tiết."}
-            loop.call_soon_threadsafe(queue.put_nowait, event)
+            publish(event)
 
         worker = asyncio.create_task(asyncio.to_thread(run))
         while True:
@@ -202,8 +252,11 @@ class EditProxy(ProxyChanges):
     ipv6: bool
 
 
-class BulkEdit(ProxyChanges):
+class ProxySelection(BaseModel):
     ids: list[str] = Field(min_length=1)
+
+
+class BulkEdit(ProxyChanges, ProxySelection):
     name_prefix: str | None = Field(default=None, max_length=40)
     upstream_proxy: str | None = Field(default=None, max_length=100000)
 
@@ -311,22 +364,30 @@ def create_one(body: CreateProxy, report=ignore_progress):
         "upstream_proxy": upstream_proxy,
         "force_masque_quic": int(body.force_masque_quic),
     }
-    with db() as conn:
-        if conn.execute("SELECT 1 FROM proxies WHERE port=?", (body.port,)).fetchone():
-            raise HTTPException(409, f"Port {body.port} is already assigned")
-        conn.execute("INSERT INTO proxies(id,name,port,username,password,endpoint,ipv6,volume,warp_license,upstream_proxy,force_masque_quic) VALUES (:id,:name,:port,:username,:password,:endpoint,:ipv6,:volume,:warp_license,:upstream_proxy,:force_masque_quic)", row)
-    try:
-        start_proxy_containers(row, body.ipv6, report=report)
-        if row["warp_license"]:
-            apply_warp_license(row["id"], row["warp_license"], row, report=report)
-        elif report is not ignore_progress and TUNNEL_PROTOCOL == "masque":
-            wait_for_masque_identity(row["id"], report=report)
-    except HTTPException:
-        remove_proxy_containers(row["id"])
-        docker("volume", "rm", row["volume"], check=False)
-        with db() as conn:
-            conn.execute("DELETE FROM proxies WHERE id=?", (row["id"],))
-        raise
+    with proxy_change_lock(row["id"]):
+        try:
+            with db() as conn:
+                conn.execute("INSERT INTO proxies(id,name,port,username,password,endpoint,ipv6,volume,warp_license,upstream_proxy,force_masque_quic) VALUES (:id,:name,:port,:username,:password,:endpoint,:ipv6,:volume,:warp_license,:upstream_proxy,:force_masque_quic)", row)
+        except sqlite3.IntegrityError as exc:
+            if exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                raise HTTPException(409, f"Port {body.port} is already assigned") from exc
+            raise
+        try:
+            start_proxy_containers(row, body.ipv6, report=report)
+            if row["warp_license"]:
+                apply_warp_license(row["id"], row["warp_license"], row, report=report)
+            elif report is not ignore_progress and TUNNEL_PROTOCOL == "masque":
+                wait_for_masque_identity(row["id"], report=report)
+        except Exception:
+            try:
+                remove_proxy_containers(row["id"])
+                docker("volume", "rm", row["volume"], check=False)
+                with db() as conn:
+                    conn.execute("DELETE FROM proxies WHERE id=?", (row["id"],))
+            except Exception:
+                logger.exception("Could not clean up failed create for %s", row["id"])
+                set_proxy_operation(row["id"], "error", "Create failed and cleanup did not complete")
+            raise
     return row
 
 
@@ -635,8 +696,19 @@ def edit_proxy(proxy_id: str, body: EditProxy, request: Request):
     return {**public_proxy(row, public_host(request)), "status": "running", "protocol": TUNNEL_PROTOCOL}
 
 
+@app.post("/api/proxies/{proxy_id}/edit/stream")
+def edit_proxy_stream(proxy_id: str, body: EditProxy):
+    def operation(report):
+        report(f"{body.name} · cổng {body.port} — Bắt đầu", completed=0, total=1)
+        row = update_proxy(proxy_id, body, name=body.name, port=body.port, report=report)
+        report(f"{row['name']} · cổng {row['port']} — Hoàn tất", level="success", completed=1, total=1)
+        return {"updated": 1, "failed": 0}
+
+    return stream_operation(operation)
+
+
 @serialize_proxy_changes
-def update_proxy(proxy_id, body, *, name=None, port=None):
+def update_proxy(proxy_id, body, *, name=None, port=None, report=ignore_progress):
     if (body.warp_license or body.upstream_proxy) and TUNNEL_PROTOCOL != "masque":
         raise HTTPException(400, "WARP+ license and SOCKS5 upstream routing are supported only with the MASQUE/usque tunnel")
     if body.force_masque_quic and TUNNEL_PROTOCOL != "masque":
@@ -672,14 +744,19 @@ def update_proxy(proxy_id, body, *, name=None, port=None):
     if updated == old and not (body.warp_license or body.clear_warp_license) and isinstance(body, BulkEdit):
         return old
     license_changed = updated["warp_license"] != old["warp_license"] or bool((body.warp_license or "").strip())
+    license_update_started = False
     set_proxy_operation(proxy_id, "restarting", "Applying proxy settings and restarting container")
     try:
+        report("Dừng container để áp dụng cấu hình mới")
         remove_proxy_containers(proxy_id)
-        start_proxy_containers(updated, bool(updated["ipv6"]))
-        if license_changed and updated["warp_license"]:
-            apply_warp_license(proxy_id, updated["warp_license"], updated)
-        elif license_changed and old["warp_license"]:
-            clear_warp_license(proxy_id, updated)
+        start_proxy_containers(updated, bool(updated["ipv6"]), report=report)
+        if license_changed:
+            license_update_started = True
+            if updated["warp_license"]:
+                apply_warp_license(proxy_id, updated["warp_license"], updated, report=report)
+            else:
+                clear_warp_license(proxy_id, updated, report=report)
+        report("Lưu cấu hình proxy")
         with db() as conn:
             try:
                 conn.execute(
@@ -689,18 +766,25 @@ def update_proxy(proxy_id, body, *, name=None, port=None):
                 )
             except sqlite3.IntegrityError as exc:
                 raise HTTPException(409, f"Port {updated['port']} is already assigned") from exc
-    except HTTPException as exc:
-        remove_proxy_containers(proxy_id)
+    except Exception as exc:
+        detail = exc.detail if isinstance(exc, HTTPException) else "Lỗi máy chủ. Xem log của panel để biết chi tiết."
+        report("Khôi phục cấu hình trước đó")
         try:
-            start_proxy_containers(old, bool(old["ipv6"]))
-            if license_changed and old["warp_license"]:
-                apply_warp_license(proxy_id, old["warp_license"], old)
-        except HTTPException as restore_error:
-            logger.error("Failed restoring %s after edit: %s", proxy_id, restore_error.detail)
+            remove_proxy_containers(proxy_id)
+            start_proxy_containers(old, bool(old["ipv6"]), report=report)
+            if license_update_started:
+                if old["warp_license"]:
+                    apply_warp_license(proxy_id, old["warp_license"], old, report=report)
+                else:
+                    clear_warp_license(proxy_id, old, report=report)
+        except Exception:
+            logger.exception("Failed restoring %s after edit", proxy_id)
             set_proxy_operation(proxy_id, "error", "Update failed and the previous container could not be restored")
-            raise HTTPException(502, f"Update failed and the previous container could not be restored. {exc.detail}") from exc
-        set_proxy_operation(proxy_id, "error", f"Edit failed; previous configuration restored. {exc.detail}")
-        raise HTTPException(exc.status_code, f"Update failed; previous settings were restored. {exc.detail}") from exc
+            raise HTTPException(502, f"Update failed and the previous container could not be restored. {detail}") from exc
+        set_proxy_operation(proxy_id, "error", f"Edit failed; previous configuration restored. {detail}")
+        if isinstance(exc, HTTPException):
+            raise HTTPException(exc.status_code, f"Update failed; previous settings were restored. {detail}") from exc
+        raise
     set_proxy_operation(proxy_id, "live", "Settings updated and container restarted")
     return updated
 
@@ -713,37 +797,29 @@ def bulk_create(body: BulkCreate, request: Request):
 def create_many(body, host=None, report=ignore_progress):
     if body.start_port + body.count - 1 > PROXY_PORT_MAX:
         raise HTTPException(422, f"Port range exceeds configured maximum {PROXY_PORT_MAX}")
-    results = []
     upstreams = [validate_upstream_proxy(line) for line in (body.upstream_proxy or "").splitlines() if line.strip()]
     if upstreams and TUNNEL_PROTOCOL != "masque":
         raise HTTPException(400, "SOCKS5 upstream routing is supported only with the MASQUE/usque tunnel")
     if body.force_masque_quic and TUNNEL_PROTOCOL != "masque":
         raise HTTPException(400, "Force QUIC requires the MASQUE/usque tunnel")
-    for index in range(body.count):
-        port = body.start_port + index
-        name = f"{body.name_prefix}-{index + 1}"
-        label = f"{name} · cổng {port}"
-        report(f"{label} — Bắt đầu ({index + 1}/{body.count})", completed=index, total=body.count)
-        try:
-            upstream_proxy = upstreams[index % len(upstreams)] if upstreams else None
-            row = create_one(CreateProxy(
-                name=name,
-                port=port,
-                ipv6=body.ipv6,
-                endpoint=body.endpoint,
-                warp_license=body.warp_license,
-                upstream_proxy=upstream_proxy,
-                force_masque_quic=body.force_masque_quic,
-            ), report=(lambda message: report(f"{label} — {message}")) if report is not ignore_progress else ignore_progress)
-            result = {"id": row["id"], "port": port, "name": name}
-            if host is not None:
-                result = {**public_proxy(row, host), "protocol": TUNNEL_PROTOCOL, "warp_plus_bound": bool(row["warp_license"])}
-            results.append({**result, "status": "running"})
-            report(f"{label} — Đã tạo", level="success", completed=index + 1, total=body.count)
-        except HTTPException as exc:
-            results.append({"port": port, "name": name, "status": "error", "error": exc.detail})
-            report(f"{label} — {exc.detail}", level="error", completed=index + 1, total=body.count)
-    return {"created": sum(result["status"] == "running" for result in results), "failed": sum(result["status"] == "error" for result in results), "results": results}
+    def create(index, target, report_stage):
+        row = create_one(CreateProxy(
+            **target,
+            ipv6=body.ipv6,
+            endpoint=body.endpoint,
+            warp_license=body.warp_license,
+            upstream_proxy=upstreams[index % len(upstreams)] if upstreams else None,
+            force_masque_quic=body.force_masque_quic,
+        ), report=report_stage)
+        result = {"id": row["id"]}
+        if host is not None:
+            result = {**public_proxy(row, host), "protocol": TUNNEL_PROTOCOL, "warp_plus_bound": bool(row["warp_license"])}
+        return {**result, "status": "running"}
+
+    targets = [{"name": f"{body.name_prefix}-{index + 1}", "port": body.start_port + index} for index in range(body.count)]
+    results = run_proxy_batch(targets, create, report, success_message="Đã tạo")
+    failed = sum(result["status"] == "error" for result in results)
+    return {"created": len(results) - failed, "failed": failed, "results": results}
 
 
 @app.post("/api/proxies/create/stream")
@@ -764,7 +840,6 @@ def bulk_create_stream(body: BulkCreate):
 
 @app.post("/api/proxies/bulk/edit")
 def bulk_edit(body: BulkEdit):
-    ids = list(dict.fromkeys(body.ids))
     upstreams = [validate_upstream_proxy(line) for line in (body.upstream_proxy or "").splitlines() if line.strip()]
     prefix = (body.name_prefix or "").strip()
     if body.clear_upstream_proxy and upstreams:
@@ -778,24 +853,51 @@ def bulk_edit(body: BulkEdit):
         raise HTTPException(422, "Chọn ít nhất một mục để cập nhật")
 
     def operation(report):
-        failed_ids = []
-        with db() as conn:
-            labels = {row["id"]: f"{row['name']} · cổng {row['port']}" for row in conn.execute("SELECT id, name, port FROM proxies")}
-        for index, proxy_id in enumerate(ids):
-            label = labels.get(proxy_id, proxy_id)
-            report(f"{label} — Đang cập nhật", completed=index, total=len(ids))
+        def update(index, target, report_stage):
             upstream = upstreams[index % len(upstreams)] if upstreams else None
             changes = body.model_copy(update={"upstream_proxy": upstream})
-            try:
-                row = update_proxy(proxy_id, changes, name=f"{prefix}-{index + 1}" if prefix else None)
-            except HTTPException as exc:
-                failed_ids.append(proxy_id)
-                report(f"{label} — {exc.detail}", level="error", completed=index + 1, total=len(ids))
-            else:
-                report(f"{row['name']} · cổng {row['port']} — Hoàn tất", level="success", completed=index + 1, total=len(ids))
-        return {"updated": len(ids) - len(failed_ids), "failed": len(failed_ids), "failed_ids": failed_ids}
+            row = update_proxy(target["id"], changes, name=f"{prefix}-{index + 1}" if prefix else None, report=report_stage)
+            return {"name": row["name"], "port": row["port"], "status": "updated"}
+
+        targets = sorted(proxy_targets(body.ids), key=lambda target: target.get("port", PROXY_PORT_MAX + 1))
+        results = run_proxy_batch(targets, update, report)
+        failed_ids = [result["id"] for result in results if result["status"] == "error"]
+        return {"updated": len(results) - len(failed_ids), "failed": len(failed_ids), "failed_ids": failed_ids}
 
     return stream_operation(operation)
+
+
+def proxy_targets(ids):
+    with db() as conn:
+        rows = {row["id"]: dict(row) for row in conn.execute("SELECT id, name, port FROM proxies")}
+    return [rows.get(proxy_id, {"id": proxy_id}) for proxy_id in dict.fromkeys(ids)]
+
+
+def stream_bulk_reset(body, reset):
+    def operation(report):
+        def run(_index, target, report_stage):
+            result = reset(target["id"], report=report_stage)
+            if result.get("ipv4_changed"):
+                result["message"] = f"IPv4 {result['previous_ipv4']} → {result['ipv4']}"
+            elif result.get("ipv4"):
+                result["message"] = f"Identity mới hoạt động · IPv4 {result['ipv4']}"
+            return result
+
+        results = run_proxy_batch(proxy_targets(body.ids), run, report)
+        failed_ids = [result["id"] for result in results if result["status"] == "error"]
+        return {"succeeded": len(results) - len(failed_ids), "failed": len(failed_ids), "failed_ids": failed_ids, "results": results}
+
+    return stream_operation(operation)
+
+
+@app.post("/api/proxies/bulk/reconnect")
+def bulk_reconnect(body: ProxySelection):
+    return stream_bulk_reset(body, reconnect_one)
+
+
+@app.post("/api/proxies/bulk/reset-keys")
+def bulk_reset_keys(body: ProxySelection):
+    return stream_bulk_reset(body, reset_one)
 
 
 @app.post("/api/proxies/{proxy_id}/rotate")
@@ -819,29 +921,36 @@ def rotate(proxy_id: str):
 
 
 @app.post("/api/proxies/{proxy_id}/reset-keys")
-@serialize_proxy_changes
 def reset_keys(proxy_id: str):
+    return reset_one(proxy_id)
+
+
+@serialize_proxy_changes
+def reset_one(proxy_id, *, report=ignore_progress):
     with db() as conn:
         row = conn.execute("SELECT * FROM proxies WHERE id=?", (proxy_id,)).fetchone()
     if not row:
         raise HTTPException(404, "Proxy not found")
-    proxy = dict(row)
-    old_volume = proxy["volume"] or f"{proxy_id}-data"
+    previous_proxy = dict(row)
+    old_volume = previous_proxy["volume"] or f"{proxy_id}-data"
     new_volume = f"{proxy_id}-keys-{secrets.token_hex(4)}"
-    proxy["volume"] = new_volume
+    proxy = {**previous_proxy, "volume": new_volume}
     set_proxy_operation(proxy_id, "resetting", "Registering fresh WARP identity")
     old_ipv4 = None
+    report("Kiểm tra IPv4 trước khi đăng ký identity mới")
     try:
         previous = subprocess.run(["curl", "-fsS", "--max-time", "5", "--socks5-hostname", f"host.docker.internal:{proxy['port']}", "-U", f"{proxy['username']}:{proxy['password']}", "https://api.ipify.org"], check=True, capture_output=True, text=True, timeout=7)
         old_ipv4 = str(ipaddress.ip_address(previous.stdout.strip()))
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError):
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError):
         pass
-    remove_proxy_containers(proxy_id)
     try:
+        report("Tạo volume cho identity WARP mới")
+        remove_proxy_containers(proxy_id)
         docker("volume", "create", new_volume)
-        start_proxy_containers(proxy, bool(proxy["ipv6"]))
+        start_proxy_containers(proxy, bool(proxy["ipv6"]), report=report)
         if proxy["warp_license"]:
-            apply_warp_license(proxy_id, proxy["warp_license"], proxy)
+            apply_warp_license(proxy_id, proxy["warp_license"], proxy, report=report)
+        report("Chờ tunnel mới có IPv4 egress")
         deadline = time.monotonic() + 120
         new_ipv4 = None
         while time.monotonic() < deadline:
@@ -861,44 +970,65 @@ def reset_keys(proxy_id: str):
             time.sleep(2)
         else:
             raise HTTPException(504, "New tunnel did not provide working IPv4 egress within 120 seconds")
-    except HTTPException as exc:
-        remove_proxy_containers(proxy_id)
+        with db() as conn:
+            conn.execute("UPDATE proxies SET volume=? WHERE id=?", (new_volume, proxy_id))
+    except Exception as exc:
+        detail = exc.detail if isinstance(exc, HTTPException) else "Lỗi máy chủ. Xem log của panel để biết chi tiết."
+        report("Khôi phục tunnel với identity trước đó")
         try:
-            start_proxy_containers({**proxy, "volume": old_volume}, bool(proxy["ipv6"]))
+            remove_proxy_containers(proxy_id)
+            start_proxy_containers(previous_proxy, bool(proxy["ipv6"]), report=report)
             if proxy["warp_license"]:
-                apply_warp_license(proxy_id, proxy["warp_license"], {**proxy, "volume": old_volume})
-        except HTTPException as restore_error:
-            logger.error("Failed restoring %s on old key volume: %s", proxy_id, restore_error.detail)
-        docker("volume", "rm", new_volume, check=False)
-        set_proxy_operation(proxy_id, "error", str(exc.detail))
-        raise HTTPException(exc.status_code, f"Could not reset keys; previous keys were retained. {exc.detail}") from exc
-    with db() as conn:
-        conn.execute("UPDATE proxies SET volume=? WHERE id=?", (new_volume, proxy_id))
-    docker("volume", "rm", old_volume, check=False)
+                apply_warp_license(proxy_id, proxy["warp_license"], previous_proxy, report=report)
+        except Exception:
+            logger.exception("Failed restoring %s on old key volume", proxy_id)
+            set_proxy_operation(proxy_id, "error", "Deep Reset failed and the previous container could not be restored")
+            raise HTTPException(502, f"Deep Reset failed and the previous container could not be restored. {detail}") from exc
+        finally:
+            remove_reset_volume(new_volume)
+        set_proxy_operation(proxy_id, "error", str(detail))
+        if isinstance(exc, HTTPException):
+            raise HTTPException(exc.status_code, f"Could not reset keys; previous keys were retained. {detail}") from exc
+        raise
+    remove_reset_volume(old_volume)
     set_proxy_operation(proxy_id, "live", "New identity registered; tunnel container is running")
     return {"id": proxy_id, "status": "restarted", "protocol": TUNNEL_PROTOCOL, "previous_ipv4": old_ipv4, "ipv4": new_ipv4, "ipv4_changed": old_ipv4 is not None and old_ipv4 != new_ipv4, "message": "New tunnel keys registered and IPv4 egress verified"}
 
 
+def remove_reset_volume(volume):
+    try:
+        docker("volume", "rm", volume, check=False)
+    except HTTPException:
+        logger.exception("Could not remove unused reset volume %s", volume)
+
+
 @app.post("/api/proxies/{proxy_id}/reconnect")
-@serialize_proxy_changes
 def reconnect_proxy(proxy_id: str):
+    return reconnect_one(proxy_id)
+
+
+@serialize_proxy_changes
+def reconnect_one(proxy_id, *, report=ignore_progress):
     with db() as conn:
         row = conn.execute("SELECT * FROM proxies WHERE id=?", (proxy_id,)).fetchone()
     if not row:
         raise HTTPException(404, "Proxy not found")
     set_proxy_operation(proxy_id, "reconnecting", "Disconnecting and reconnecting with existing identity")
     try:
+        report("Kết nối lại với identity hiện tại")
         if row["upstream_proxy"]:
             remove_proxy_containers(proxy_id)
-            start_proxy_containers(dict(row), bool(row["ipv6"]))
+            start_proxy_containers(dict(row), bool(row["ipv6"]), report=report)
         else:
             docker("restart", proxy_id)
         state = docker("inspect", "-f", "{{.State.Status}}", proxy_id, check=False).stdout.strip()
         if state != "running":
             raise HTTPException(502, f"Proxy did not return to running state: {state or 'unknown'}")
+        report("Kiểm tra egress qua proxy")
         egress = wait_for_proxy_egress(row)
-    except HTTPException as exc:
-        set_proxy_operation(proxy_id, "error", str(exc.detail))
+    except Exception as exc:
+        detail = exc.detail if isinstance(exc, HTTPException) else "Lỗi máy chủ. Xem log của panel để biết chi tiết."
+        set_proxy_operation(proxy_id, "error", str(detail))
         raise
     set_proxy_operation(proxy_id, "live", "Reconnected using existing WARP identity")
     return {"id": proxy_id, "status": "reconnected", "protocol": TUNNEL_PROTOCOL, "egress": egress, "message": "Client reconnected; existing identity retained and egress verified"}
@@ -919,7 +1049,7 @@ def proxy_status():
     for row in rows:
         proxy_id = row["id"]
         operation = operations.get(proxy_id)
-        if operation and operation["state"] in {"resetting", "reconnecting", "checking", "rotating", "deleting"}:
+        if operation and operation["state"] in {"restarting", "resetting", "reconnecting", "checking", "rotating", "deleting"}:
             state = operation["state"]
         else:
             inspect = docker("inspect", "-f", "{{.State.Status}}", proxy_id, check=False)
