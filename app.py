@@ -3,6 +3,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
 import sqlite3
 import subprocess
@@ -262,10 +263,21 @@ class BulkEdit(ProxyChanges, ProxySelection):
 
 
 def validate_upstream_proxy(value):
+    value = (value or "").strip()
     if not value:
         return None
-    value = value.strip()
     try:
+        if any(character.isspace() for character in value):
+            raise ValueError()
+        if not re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*://", value):
+            # Provider lists also use host:port:username:password (IPv6 needs brackets).
+            credentials = re.fullmatch(r"(\[[^\]]+\]|[^:/@?#]+):([0-9]+):([^:]+):(.*)", value)
+            if credentials:
+                host, port, username, password = credentials.groups()
+                username = urllib.parse.quote(username, safe="")
+                password = urllib.parse.quote(password, safe="")
+                value = f"{username}:{password}@{host}:{port}"
+            value = "socks5://" + value
         parsed = urllib.parse.urlsplit(value)
         username = urllib.parse.unquote(parsed.username or "")
         password = urllib.parse.unquote(parsed.password or "")
@@ -277,13 +289,16 @@ def validate_upstream_proxy(value):
             and not parsed.path
             and not parsed.query
             and not parsed.fragment
-            and not any(character.isspace() for character in value)
             and all(character.isprintable() for character in username + password)
         )
     except ValueError:
         valid = False
     if not valid:
-        raise HTTPException(422, "Upstream must be a SOCKS5 URL, for example socks5h://user:password@host:1080")
+        raise HTTPException(
+            422,
+            "Upstream must be host:port, user:password@host:port, host:port:user:password, "
+            "or a socks5:// / socks5h:// URL; use [IPv6]:port for IPv6",
+        )
     return value
 
 
